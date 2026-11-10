@@ -23,7 +23,7 @@
 
 ### 小游戏（appType 4）网络抓取
 
-小游戏会被自动识别（标题 `GameIndex` 的 `page-frame.html` 目标）。原生 WMPF 调试桥的 webview 消息过滤器（`devtools_message_filter_webview.cc`，位于浏览器进程 0x92f2344 的 `==6` 守卫分支）默认丢弃带 URL 的网络事件；direct 模式会指纹校验后 NOP 该守卫（2026-11-10 在 4.1.13.98 实测），`Network.requestWillBeSent`/`responseReceived` 连完整载荷放出。因此网络面板可显示：**完整 URL（含路径）、方法、请求/响应头、POST 数据、状态码、字节数、耗时、WebSocket 帧计数、壳层 Console**。仍受限：**WebSocket 的 URL**（`webSocketCreated` 仍被丢弃，帧行显示为计数）与请求/响应体大小上限同全局捕获配置。若指纹不匹配（微信升级），自动回落 ExtraInfo 域名级抓取（Host/Referer/头/状态码，无路径）。
+小游戏会被自动识别（标题 `GameIndex` 的 `page-frame.html` 目标）。原生 WMPF 调试桥的 webview 消息过滤器（`devtools_message_filter_webview.cc`，位于浏览器进程 0x92f2344 的 `==6` 守卫分支）默认丢弃带 URL 的网络事件；direct 模式会指纹校验后 NOP 该守卫（2026-11-10 在 4.1.13.98 实测），`Network.requestWillBeSent`/`responseReceived` 连完整载荷放出。因此网络面板可显示：**完整 URL（含路径）、方法、请求/响应头、POST 数据、响应体（`Network.getResponseBody` 主动拉取，受捕获上限配置约束）、状态码、字节数、耗时、WebSocket 帧计数、壳层 Console**。仍受限：**WebSocket 的 URL**（`webSocketCreated` 仍被丢弃，帧行显示为计数）。若指纹不匹配（微信升级），自动回落 ExtraInfo 域名级抓取（Host/Referer/头/状态码，无路径与响应体）。
 
 ## 版本支持
 

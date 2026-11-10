@@ -82,6 +82,9 @@ GAME_REQ = {}      # appid -> {requestId: {host, header, status, bytes, t, url}}
 # with full request/response headers — including Host and Referer (which
 # carries the appid). Rebuilding rows from those gives host-level network
 # capture for mini-games; only path and body stay out of reach.
+RESPONSE_FACTS = {}   # (appid, requestId) -> {url, status, header, t} — the
+# dashboard store replaces a row's response event wholesale, so the
+# getResponseBody follow-up must re-emit url/status/header alongside the body.
 
 
 def is_game_frame(target):
@@ -161,6 +164,7 @@ class Br:
         self.buf = []
         self.reader = None
         self.contexts = {}
+        self._body_tasks = set()
 
     async def start(self):
         self.reader = asyncio.create_task(self._rd())
@@ -198,6 +202,12 @@ class Br:
                 self._emit_game_event(web_appid, method, params)
             else:
                 self._emit_web_event(web_appid, method, params)
+            if method == "Network.loadingFinished":
+                # the body itself is not pushed by CDP — pull it once the
+                # response finished (works for both web and game sessions)
+                request_id = str(params.get("requestId") or "")
+                if request_id:
+                    self._schedule_body_fetch(sid, web_appid, request_id)
         if method == "Runtime.executionContextCreated":
             context = params.get("context") or {}
             if context.get("id") is not None:
@@ -244,6 +254,68 @@ class Br:
             return value["description"]
         return value.get("type", "")
 
+    def _schedule_body_fetch(self, sid, appid, request_id):
+        """Pull response bodies via Network.getResponseBody (best effort,
+        capped concurrency — bodies are never pushed by the protocol)."""
+        if len(self._body_tasks) >= 8:
+            return
+        try:
+            task = asyncio.get_event_loop().create_task(
+                self._fetch_response_body(sid, appid, request_id))
+        except RuntimeError:
+            return
+        self._body_tasks.add(task)
+        task.add_done_callback(self._body_tasks.discard)
+
+    async def _fetch_response_body(self, sid, appid, request_id):
+        try:
+            # Br.cmd already unwraps the CDP envelope: success returns the
+            # result object directly, failures an error dict without "body"
+            result = await self.cmd("Network.getResponseBody", sid,
+                                    requestId=request_id, timeout=6)
+        except Exception:
+            return
+        if not isinstance(result, dict) or result.get("body") is None:
+            return
+        body = result["body"]
+        if result.get("base64"):
+            body = self._decode_body(body)
+        limit = int(load_config().get("response_body", 131072))
+        truncated = len(body) > limit
+        if truncated:
+            body = body[:limit]
+        facts = RESPONSE_FACTS.get((appid, request_id))
+        if facts is None:
+            slot = GAME_REQ.get(appid, {}).get(request_id) or {}
+            facts = {"url": slot.get("url", ""), "status": slot.get("status"),
+                     "header": slot.get("header", {})}
+        emit({"t": time.time(), "appid": appid, "type": "response",
+              "data": {"id": request_id, "url": facts.get("url", ""),
+                       "status": facts.get("status"), "header": facts.get("header", {}),
+                       "data": body,
+                       "capture": {"body": {"truncated": truncated,
+                                            "original_chars": len(body),
+                                            "captured_chars": min(len(body), limit),
+                                            "limit": limit}}}})
+
+    @staticmethod
+    def _decode_body(b64):
+        import base64
+        try:
+            raw = base64.b64decode(b64)
+            return raw.decode("utf-8")       # strict: binary stays binary
+        except (ValueError, UnicodeDecodeError):
+            return "(二进制响应体)"
+
+    @staticmethod
+    def _remember_response(appid, request_id, url, status, header):
+        RESPONSE_FACTS[(appid, str(request_id))] = {"url": url, "status": status,
+                                                    "header": header or {},
+                                                    "t": time.time()}
+        if len(RESPONSE_FACTS) > 2048:
+            for key, value in sorted(RESPONSE_FACTS.items(), key=lambda kv: kv[1]["t"])[:1024]:
+                RESPONSE_FACTS.pop(key, None)
+
     @classmethod
     def _emit_web_event(cls, appid, method, params):
         """Persist native web CDP events in the same bounded event stream."""
@@ -272,6 +344,9 @@ class Br:
                            "data": request.get("postData")}})
         elif method == "Network.responseReceived":
             response = params.get("response") or {}
+            cls._remember_response(appid, params.get("requestId"),
+                                   response.get("url", ""), response.get("status"),
+                                   response.get("headers"))
             emit({"t": now, "appid": appid, "type": "response",
                   "data": {"id": params.get("requestId"), "url": response.get("url", ""),
                            "status": response.get("status"),
@@ -376,6 +451,8 @@ class Br:
             if slot is not None and not slot.get("raw"):
                 slot["url"] = response.get("url") or slot["url"]
                 slot["status"] = response.get("status", slot["status"])
+                cls._remember_response(appid, request_id, slot["url"],
+                                       slot["status"], response.get("headers"))
                 emit({"t": now, "appid": appid, "type": "response",
                       "data": {"id": request_id, "url": slot["url"],
                                "status": slot["status"],
@@ -389,6 +466,8 @@ class Br:
             return
         if method == "Network.responseReceivedExtraInfo" and slot is not None:
             slot["status"] = params.get("statusCode")
+            cls._remember_response(appid, request_id, slot["url"],
+                                   params.get("statusCode"), params.get("headers"))
             emit({"t": now, "appid": appid, "type": "response",
                   "data": {"id": request_id, "url": slot["url"],
                            "status": params.get("statusCode"),

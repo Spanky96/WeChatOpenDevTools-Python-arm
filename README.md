@@ -21,9 +21,9 @@
 
 网页使用 JavaScript 实现部分调试协议的 Chii，并非原生 Chrome CDP。它不能补录注入前的请求，也不提供完整浏览器网络栈。Sources 标签可见不代表原生断点可用。严格 CSP、跨进程 iframe 和其他微信版本尚未验证。
 
-### 小游戏（appType 4）当前边界
+### 小游戏（appType 4）网络抓取
 
-小游戏会被自动识别（标题 `GameIndex` 的 `page-frame.html` 目标）并显示为「小游戏·受限通道」，不再无限重试，但其网络抓取**受限**：游戏逻辑运行在 `WeApp` 渲染器（`--wmpf-render-type=2 --wmpf-appid=…`）的引擎隔离上下文中，原生 WMPF 调试桥对该上下文既不派发 `executionContextCreated`/`scriptParsed`，也会丢弃 `Network.requestWillBeSent`、`Network.responseReceived` 与 WebSocket 帧载荷（2026-11-10 在 4.1.13.98 实测）。因此当前可回传：壳层 Console、请求完成时机/字节数、WebSocket 帧计数；**URL、请求/响应体暂不可得**。抓取完整小游戏网络需要下一步在原生桥侧打通事件白名单或隔离上下文寻址。
+小游戏会被自动识别（标题 `GameIndex` 的 `page-frame.html` 目标）。原生 WMPF 调试桥的 webview 消息过滤器（`devtools_message_filter_webview.cc`，位于浏览器进程 0x92f2344 的 `==6` 守卫分支）默认丢弃带 URL 的网络事件；direct 模式会指纹校验后 NOP 该守卫（2026-11-10 在 4.1.13.98 实测），`Network.requestWillBeSent`/`responseReceived` 连完整载荷放出。因此网络面板可显示：**完整 URL（含路径）、方法、请求/响应头、POST 数据、状态码、字节数、耗时、WebSocket 帧计数、壳层 Console**。仍受限：**WebSocket 的 URL**（`webSocketCreated` 仍被丢弃，帧行显示为计数）与请求/响应体大小上限同全局捕获配置。若指纹不匹配（微信升级），自动回落 ExtraInfo 域名级抓取（Host/Referer/头/状态码，无路径）。
 
 ## 版本支持
 

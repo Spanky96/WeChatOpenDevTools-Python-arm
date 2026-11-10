@@ -21,6 +21,7 @@
     let enabled = false;
     let forceLoad = false;
     let filterBranch = null;
+    let webviewBranch = null;
     let filterPatched = false;
     let disposed = false;
     let connectionLeaseUntil = 0;
@@ -78,13 +79,25 @@
     }
 
     function setFilter(bypass) {
+        const branches = [filterBranch, webviewBranch].filter(Boolean);
         if (bypass && !filterPatched) {
-            if (filterBranch.readU32() !== 0x54000200) throw new Error('filter_branch_changed');
-            Memory.patchCode(filterBranch, 4, code => code.writeU32(0xd503201f));
+            for (const branch of branches) {
+                const current = branch.readU32();
+                // tolerate a leftover NOP from an unclean predecessor so the
+                // script can re-arm after a hard kill
+                if (current !== 0x54000200 && current !== 0xd503201f) {
+                    throw new Error('filter_branch_changed');
+                }
+                if (current === 0x54000200) {
+                    Memory.patchCode(branch, 4, code => code.writeU32(0xd503201f));
+                }
+            }
             filterPatched = true;
         } else if (!bypass && filterPatched) {
-            if (filterBranch.readU32() === 0xd503201f) {
-                Memory.patchCode(filterBranch, 4, code => code.writeU32(0x54000200));
+            for (const branch of branches) {
+                if (branch.readU32() === 0xd503201f) {
+                    Memory.patchCode(branch, 4, code => code.writeU32(0x54000200));
+                }
             }
             filterPatched = false;
         }
@@ -133,6 +146,23 @@
         filterBranch = module.base.add(0x92f476c);
         if (!mapped(filterBranch, 4, 'r') || !mapped(filterBranch, 4, 'x')
                 || filterBranch.readU32() !== 0x54000200) throw new Error('fingerprint_mismatch');
+        // The filter that actually gates applet targets is the WEBVIEW variant
+        // (0x92f2344, guard b.eq @0x92f2390): verified 2026-11-10 — bypassing
+        // it releases Network.requestWillBeSent/responseReceived with full
+        // request/response payloads for mini-game targets. The applet_webview
+        // guard above stays patched as defense in depth for other variants.
+        if (fingerprint(module, 0x92f2344,
+                'fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ffc307d1')) {
+            const candidate = module.base.add(0x92f2390);
+            if (mapped(candidate, 4, 'r') && mapped(candidate, 4, 'x')) {
+                const current = candidate.readU32();
+                if (current === 0x54000200 || current === 0xd503201f) {
+                    webviewBranch = candidate;
+                    log('scene', 'probe', {webview_filter: current === 0x54000200
+                        ? 'guard_found' : 'already_bypassed'});
+                }
+            }
+        }
 
         hooks.push(Interceptor.attach(module.base.add(0x5722e00), {
             onEnter: function (args) {

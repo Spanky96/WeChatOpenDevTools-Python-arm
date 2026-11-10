@@ -76,6 +76,12 @@ GAME_WS = {}       # appid -> {requestId: {"up": n, "down": n, "last": ts}}
 GAME_CONSOLE = {}  # appid -> {signature: last emit ts} — the game shell can
 # repeat identical trace lines (getFixedWindowSize resize loop) dozens of
 # times per second; collapsing them keeps the event store usable.
+GAME_REQ = {}      # appid -> {requestId: {host, header, status, bytes, t, url}}
+# The native WMPF bridge drops Network.requestWillBeSent/responseReceived for
+# applet targets (verified 2026-11-10) but forwards BOTH *ExtraInfo events
+# with full request/response headers — including Host and Referer (which
+# carries the appid). Rebuilding rows from those gives host-level network
+# capture for mini-games; only path and body stay out of reach.
 
 
 def is_game_frame(target):
@@ -277,10 +283,11 @@ class Br:
 
     @classmethod
     def _emit_game_event(cls, appid, method, params):
-        """Mini-game shell telemetry: console flows whole (with identical-line
-        collapsing); network arrives as lifecycle events only (URLs/payloads
-        are stripped by the native bridge), so requests become timing rows and
-        WebSocket activity becomes counters."""
+        """Mini-game shell telemetry. Console flows whole (with identical-line
+        collapsing). Network is rebuilt from the events the native bridge does
+        forward: both ExtraInfo events carry full headers (Host/Referer), so
+        requests get host-level rows; lifecycle events add status and bytes;
+        WebSocket activity becomes frame counters."""
         now = time.time()
         if method == "Runtime.consoleAPICalled":
             signature = json.dumps([params.get("type", "log"),
@@ -298,35 +305,132 @@ class Br:
         if method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown"):
             cls._emit_web_event(appid, method, params)
             return
-        if method == "Network.loadingFinished":
+        if method == "Network.requestWillBeSent":
+            # full-payload events flow once the native webview filter is
+            # bypassed (sniper direct transport) — use the real web rows and
+            # mark the id so ExtraInfo fallbacks do not clobber them
             request_id = str(params.get("requestId") or "")
-            if not request_id:
+            if request_id:
+                cls._game_request_slot(appid, request_id)["raw"] = True
+            cls._emit_web_event(appid, method, params)
+            return
+        if method == "Network.responseReceived":
+            request_id = str(params.get("requestId") or "")
+            slot = GAME_REQ.get(appid, {}).get(request_id)
+            if slot is not None and slot.get("raw"):
+                cls._emit_web_event(appid, method, params)
                 return
-            emit({"t": now, "appid": appid, "type": "request",
-                  "data": {"id": request_id, "url": GAME_FILTERED_URL,
-                           "method": "--", "header": {}, "api": "game"}})
-            emit({"t": now, "appid": appid, "type": "response",
-                  "data": {"id": request_id, "url": GAME_FILTERED_URL,
-                           "status": "完成", "header": {},
-                           "data": f"encoded {params.get('encodedDataLength', 0)} bytes"}})
+            cls._game_lifecycle(appid, method, params, now)   # fallback path
+            return
+        if method == "Network.requestWillBeSentExtraInfo":
+            cls._game_extra_info(appid, params, now)
+        elif method in ("Network.responseReceivedExtraInfo", "Network.dataReceived",
+                        "Network.loadingFinished", "Network.loadingFailed"):
+            cls._game_lifecycle(appid, method, params, now)
         elif method in ("Network.webSocketFrameSent", "Network.webSocketFrameReceived"):
-            request_id = str(params.get("requestId") or "")
-            if not request_id:
-                return
-            slots = GAME_WS.setdefault(appid, {})
-            slot = slots.setdefault(request_id, {"up": 0, "down": 0, "last": 0.0})
-            slot["up" if method.endswith("FrameSent") else "down"] += 1
-            if now - slot["last"] < 4:
-                return
-            slot["last"] = now
-            row_id = "ws:" + request_id
-            emit({"t": now, "appid": appid, "type": "request",
-                  "data": {"id": row_id, "url": GAME_FILTERED_WS,
-                           "method": "WS", "header": {}}})
+            cls._game_ws_frames(appid, method, params, now)
+
+    @staticmethod
+    def _game_request_slot(appid, request_id):
+        slots = GAME_REQ.setdefault(appid, {})
+        slot = slots.get(request_id)
+        if slot is None:
+            if len(slots) >= 512:
+                for key, value in sorted(slots.items(), key=lambda kv: kv[1]["t"])[:128]:
+                    slots.pop(key, None)
+            slot = slots[request_id] = {"host": "", "url": GAME_FILTERED_URL,
+                                        "header": {}, "status": None,
+                                        "bytes": 0, "t": 0.0}
+        return slot
+
+    @classmethod
+    def _game_extra_info(cls, appid, params, now):
+        """requestWillBeSentExtraInfo keeps full request headers through the
+        native filter — Host gives the domain, Referer ties the row to the
+        appid; only the path stays hidden."""
+        request_id = str(params.get("requestId") or "")
+        headers = params.get("headers")
+        if not request_id or not isinstance(headers, dict):
+            return
+        slot = cls._game_request_slot(appid, request_id)
+        if slot.get("raw"):
+            return   # full-payload row already owns this request
+        host = headers.get("Host") or headers.get("host") or slot["host"]
+        slot.update({"host": host, "header": headers, "t": now,
+                     "url": f"https://{host}/(路径被原生桥过滤)" if host else slot["url"]})
+        emit({"t": now, "appid": appid, "type": "request",
+              "data": {"id": request_id, "url": slot["url"], "method": "--",
+                       "header": headers, "api": "game"}})
+
+    @classmethod
+    def _game_lifecycle(cls, appid, method, params, now):
+        request_id = str(params.get("requestId") or "")
+        if not request_id:
+            return
+        slot = GAME_REQ.get(appid, {}).get(request_id)
+        if method == "Network.responseReceived":
+            # full response event without a requestWillBeSent row (request
+            # started before attach): the response object still carries the
+            # complete URL — upgrade the slot from host-only to real URL
+            response = params.get("response") or {}
+            if slot is not None and not slot.get("raw"):
+                slot["url"] = response.get("url") or slot["url"]
+                slot["status"] = response.get("status", slot["status"])
+                emit({"t": now, "appid": appid, "type": "response",
+                      "data": {"id": request_id, "url": slot["url"],
+                               "status": slot["status"],
+                               "header": response.get("headers") or {}}})
+            return
+        if slot is not None and slot.get("raw"):
+            return   # real rows own this request; skip synthetic lifecycle
+        if method == "Network.dataReceived":
+            if slot is not None:
+                slot["bytes"] += params.get("encodedDataLength") or 0
+            return
+        if method == "Network.responseReceivedExtraInfo" and slot is not None:
+            slot["status"] = params.get("statusCode")
             emit({"t": now, "appid": appid, "type": "response",
-                  "data": {"id": row_id, "url": GAME_FILTERED_WS,
-                           "status": "活跃", "header": {},
-                           "data": f"↑{slot['up']} ↓{slot['down']} 帧"}})
+                  "data": {"id": request_id, "url": slot["url"],
+                           "status": params.get("statusCode"),
+                           "header": params.get("headers") or {}}})
+            return
+        if method == "Network.loadingFinished":
+            total = (slot or {}).get("bytes") or params.get("encodedDataLength") or 0
+            if slot is None:  # request never seen (cached/pre-attach) — timing only
+                emit({"t": now, "appid": appid, "type": "request",
+                      "data": {"id": request_id, "url": GAME_FILTERED_URL,
+                               "method": "--", "header": {}, "api": "game"}})
+            emit({"t": now, "appid": appid, "type": "response",
+                  "data": {"id": request_id,
+                           "url": slot["url"] if slot else GAME_FILTERED_URL,
+                           "status": (slot or {}).get("status") or "完成",
+                           "header": {}, "data": f"encoded {total} bytes"}})
+            return
+        if method == "Network.loadingFailed":
+            emit({"t": now, "appid": appid, "type": "fail",
+                  "data": {"id": request_id,
+                           "url": slot["url"] if slot else GAME_FILTERED_URL,
+                           "err": params.get("errorText", "network request failed")}})
+
+    @classmethod
+    def _game_ws_frames(cls, appid, method, params, now):
+        request_id = str(params.get("requestId") or "")
+        if not request_id:
+            return
+        slots = GAME_WS.setdefault(appid, {})
+        slot = slots.setdefault(request_id, {"up": 0, "down": 0, "last": 0.0})
+        slot["up" if method.endswith("FrameSent") else "down"] += 1
+        if now - slot["last"] < 4:
+            return
+        slot["last"] = now
+        row_id = "ws:" + request_id
+        emit({"t": now, "appid": appid, "type": "request",
+              "data": {"id": row_id, "url": GAME_FILTERED_WS,
+                       "method": "WS", "header": {}}})
+        emit({"t": now, "appid": appid, "type": "response",
+              "data": {"id": row_id, "url": GAME_FILTERED_WS,
+                       "status": "活跃", "header": {},
+                       "data": f"↑{slot['up']} ↓{slot['down']} 帧"}})
 
     async def _on_event(self, m):
         sid = m.get("sessionId")

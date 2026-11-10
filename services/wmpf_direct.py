@@ -12,6 +12,9 @@ from google.protobuf.message import DecodeError
 from websockets.exceptions import ConnectionClosed
 from websockets.legacy.server import serve
 
+import os
+import time
+
 MAX_MESSAGE = 32 * 1024 * 1024
 
 
@@ -67,7 +70,35 @@ def decode_frame(raw):
             raise ValueError("invalid CDP method")
         if "params" in payload and not isinstance(payload["params"], dict):
             raise ValueError("invalid CDP event params")
+    if _tap_enabled():
+        _tap(frame.category, payload, len(data))
     return frame.category, payload
+
+
+# Runtime-switchable diagnostic: touch /tmp/wechat_rea/direct_tap.on and every
+# inbound frame's method + params shape is logged to direct_tap.jsonl — the
+# ground truth for what the native filter actually sends (frames whose payload
+# decodes to {} are otherwise dropped invisibly).
+TAP_FLAG = "/tmp/wechat_rea/direct_tap.on"
+TAP_PATH = "/tmp/wechat_rea/direct_tap.jsonl"
+_tap_counts = Counter()
+
+
+def _tap_enabled():
+    return os.path.exists(TAP_FLAG)
+
+
+def _tap(category, payload, size):
+    params = payload if isinstance(payload, dict) else {}
+    record = {"t": time.time(), "category": category, "bytes": size,
+              "method": params.get("method"),
+              "params_keys": sorted(params.get("params") or {}),
+              "empty": not payload}
+    key = (record["method"] or "<none>", str(record["params_keys"]))
+    _tap_counts[key] += 1
+    if _tap_counts[key] <= 2 or _tap_counts[key] % 200 == 0:
+        with open(TAP_PATH, "a") as f:
+            f.write(json.dumps({**record, "seen": _tap_counts[key]}) + "\n")
 
 
 class DirectBridge:

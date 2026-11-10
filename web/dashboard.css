@@ -23,3 +23,8 @@ dialog{border:1px solid var(--line);border-radius:8px;padding:22px;width:400px;m
 .app-item-top svg{flex-shrink:0}
 .session-title h2{font-family:inherit}
 @media(max-width:760px){.h5-service-status,.app-group-title,.group-state{display:none}.app-item-sub{-webkit-line-clamp:1}.h5-workspace{min-height:300px}}
+.type-badge{color:var(--blue);font-size:9px;background:rgba(134,184,232,.12);border-radius:3px;padding:1px 4px;margin-left:6px;white-space:nowrap}
+.type-badge.type-img{color:var(--green);background:rgba(96,190,144,.12)}
+.type-badge.type-css{color:var(--amber);background:rgba(217,181,102,.12)}
+.type-badge.type-doc{color:var(--dim);background:rgba(149,157,164,.12)}
+.image-preview{max-width:100%;max-height:340px;border-radius:6px;border:1px solid var(--line);background:var(--panel)}

@@ -178,6 +178,28 @@ def guess_mime(body):
     return "text/plain"
 
 
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico")
+
+
+def inject_type(url, resource_type=None, headers=None):
+    """DevTools groups rows by this type: game engines download images via
+    XHR/fetch so the protocol type mislabels them — classify by extension and
+    Content-Type so avatars/assets land in the Img filter."""
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "content-type" and str(value).split(";")[0].strip().lower().startswith("image/"):
+            return "Image"
+    if str(url or "").lower().split("?")[0].endswith(IMAGE_EXT):
+        return "Image"
+    return resource_type or "XHR"
+
+
+def header_content_type(headers):
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "content-type":
+            return str(value).split(";")[0].strip() or None
+    return None
+
+
 class NetInjector:
     """Feeds agent-captured wx.request traffic as Network.* events."""
 
@@ -327,7 +349,7 @@ class NetInjector:
                     "timestamp": t,
                     "wallTime": t,
                     "redirectHasExtraInfo": False,
-                    "type": "XHR",
+                    "type": inject_type(d.get("url"), d.get("resource_type")),
                     "initiator": self.initiator(d),
                 })
             elif e.get("type") == "response":
@@ -341,7 +363,12 @@ class NetInjector:
                 if capture.get("truncated"):
                     body = (body or "") + "\n[REA: response body truncated at " + str(capture.get("limit")) + " characters]"
                 b["resp"] = body
-                b["mime"] = guess_mime(body)
+                headers = parse_headers(d.get("header"))
+                if isinstance(body, str) and body.startswith("data:") and ";" in body[:48]:
+                    mime = body[5:body.index(";")]        # data URI carries it
+                else:
+                    mime = header_content_type(headers) or guess_mime(body) or d.get("mimeType")
+                b["mime"] = mime
                 length = len((body or "").encode("utf-8"))
                 b["size"] += length
                 self.body_bytes += length
@@ -350,13 +377,15 @@ class NetInjector:
                     "requestId": rid,
                     "loaderId": "rea",
                     "timestamp": t,
-                    "type": "XHR",
+                    "type": inject_type(d.get("url"), None, headers)
+                            if mime.startswith("image/") else
+                            inject_type(d.get("url"), d.get("resource_type")),
                     "hasExtraInfo": False,
                     "response": {
                         "url": d.get("url", ""),
                         "status": d.get("status") or 200,
                         "statusText": "",
-                        "headers": parse_headers(d.get("header")),
+                        "headers": headers,
                         "mimeType": b["mime"],
                         "connectionReused": False,
                         "connectionId": 0,
@@ -385,6 +414,10 @@ class NetInjector:
         body = b.get("resp")
         if body is None:
             return None
+        if isinstance(body, str) and body.startswith("data:") and ";base64," in body[:64]:
+            # serve captured images as real base64 so DevTools previews them
+            return {"body": body.split(";base64,", 1)[1][:200_000],
+                    "base64Encoded": True}
         return {"body": body[:100_000], "base64Encoded": False}
 
     async def loop(self):
@@ -540,6 +573,18 @@ async def proxy_session(front_ws, target_id, bridge_port, appid=None):
         await asyncio.gather(*tasks, *([feeder] if feeder else []),
                              return_exceptions=True)
         await back.close()
+        if appid and not str(appid).startswith("web:"):
+            # the bridge routes a target's native events to one session at a
+            # time — hand capture back to the daemon when DevTools disconnects
+            try:
+                import urllib.request
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8777/api/retry",
+                    data=json.dumps({"appid": appid}).encode(),
+                    headers={"Content-Type": "application/json"})
+                await asyncio.to_thread(urllib.request.urlopen, req, 3)
+            except Exception:
+                pass
 
 
 async def handler(ws):

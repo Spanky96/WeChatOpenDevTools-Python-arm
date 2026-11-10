@@ -277,22 +277,32 @@ class Br:
             return
         if not isinstance(result, dict) or result.get("body") is None:
             return
-        body = result["body"]
-        if result.get("base64"):
-            body = self._decode_body(body)
-        limit = int(load_config().get("response_body", 131072))
-        truncated = len(body) > limit
-        if truncated:
-            body = body[:limit]
         facts = RESPONSE_FACTS.get((appid, request_id))
         if facts is None:
             slot = GAME_REQ.get(appid, {}).get(request_id) or {}
             facts = {"url": slot.get("url", ""), "status": slot.get("status"),
                      "header": slot.get("header", {})}
+        body = result["body"]
+        content_type = ""
+        for key, value in (facts.get("header") or {}).items():
+            if str(key).lower() == "content-type":
+                content_type = str(value).split(";")[0].strip().lower()
+                break
+        limit = int(load_config().get("response_body", 131072))
+        if result.get("base64") and content_type.startswith("image/"):
+            # keep images previewable as data URIs (base64 capped by limit)
+            truncated = len(body) > limit
+            body = "data:" + content_type + ";base64," + body[:limit]
+        else:
+            if result.get("base64"):
+                body = self._decode_body(body)
+            truncated = len(body) > limit
+            if truncated:
+                body = body[:limit]
         emit({"t": time.time(), "appid": appid, "type": "response",
               "data": {"id": request_id, "url": facts.get("url", ""),
                        "status": facts.get("status"), "header": facts.get("header", {}),
-                       "data": body,
+                       "data": body, "mimeType": content_type or None,
                        "capture": {"body": {"truncated": truncated,
                                             "original_chars": len(body),
                                             "captured_chars": min(len(body), limit),
@@ -341,7 +351,8 @@ class Br:
                   "data": {"id": params.get("requestId"), "url": request.get("url", ""),
                            "method": request.get("method", "GET"),
                            "header": request.get("headers") or {},
-                           "data": request.get("postData")}})
+                           "data": request.get("postData"),
+                           "resource_type": params.get("type")}})
         elif method == "Network.responseReceived":
             response = params.get("response") or {}
             cls._remember_response(appid, params.get("requestId"),
@@ -350,7 +361,8 @@ class Br:
             emit({"t": now, "appid": appid, "type": "response",
                   "data": {"id": params.get("requestId"), "url": response.get("url", ""),
                            "status": response.get("status"),
-                           "header": response.get("headers") or {}}})
+                           "header": response.get("headers") or {},
+                           "mimeType": response.get("mimeType")}})
         elif method == "Network.loadingFailed":
             emit({"t": now, "appid": appid, "type": "fail",
                   "data": {"id": params.get("requestId"),

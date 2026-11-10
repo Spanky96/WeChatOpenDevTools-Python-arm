@@ -193,6 +193,10 @@ class DirectBridge:
                     self.rejected[kind] += 1
                     if self.rejected[kind] == 1 or self.rejected[kind] % 100 == 0:
                         print(f"[direct] rejected frame: {kind} count={self.rejected[kind]} bytes={len(raw)}", flush=True)
+                    if _tap_enabled():
+                        _tap("reject", {"kind": kind, "bytes": len(raw),
+                                        "head_hex": raw[:64].hex(),
+                                        "head_text": raw[:64].decode("utf-8", "replace")}, len(raw))
         except ConnectionClosed as error:
             print(f"[direct] native websocket closed code={error.code}", flush=True)
         finally:

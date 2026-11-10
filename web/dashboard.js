@@ -194,7 +194,8 @@ function renderNetwork(force = false) {
     const request = row.request?.data || {}, response = row.response?.data || {};
     const elapsed = duration(row), code = row.fail ? '失败' : response.status || '等待';
     const statusClass = row.fail || response.status >= 400 ? 'error-text' : row.response ? 'success-text' : 'muted';
-    return `<tr class="nrow${state.netSel === row.id ? ' selected' : ''}" data-request="${esc(row.id)}" tabindex="0" aria-label="${esc(name)}"><td><span class="status-code ${statusClass}">${esc(code)}</span></td><td title="${esc(row.url)}"><div class="request-name">${esc(name)}${truncated(row) ? '<span class="truncated-badge">截断</span>' : ''}</div><div class="request-domain">${esc(host)}</div></td><td class="method">${esc(request.method || '--')}</td><td class="size-cell">${row.response ? bytes(textSize(response.data)) : '--'}</td><td class="time-cell">${elapsed === null ? '--' : Math.round(elapsed) + ' ms'}</td></tr>`;
+    const kind = resourceKind(row);
+    return `<tr class="nrow${state.netSel === row.id ? ' selected' : ''}" data-request="${esc(row.id)}" tabindex="0" aria-label="${esc(name)}"><td><span class="status-code ${statusClass}">${esc(code)}</span></td><td title="${esc(row.url)}"><div class="request-name">${esc(name)}${kind !== 'XHR' ? `<span class="type-badge type-${kind.toLowerCase()}">${esc(kind)}</span>` : ''}${truncated(row) ? '<span class="truncated-badge">截断</span>' : ''}</div><div class="request-domain">${esc(host)}</div></td><td class="method">${esc(request.method || '--')}</td><td class="size-cell">${row.response ? bytes(textSize(response.data)) : '--'}</td><td class="time-cell">${elapsed === null ? '--' : Math.round(elapsed) + ' ms'}</td></tr>`;
   }).join('');
   const row = app.network.get(state.netSel);
   $('net-detail').classList.toggle('hidden', !row);
@@ -203,6 +204,12 @@ function renderNetwork(force = false) {
 }
 function pairs(values) { return '<dl>' + Object.entries(values).map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(typeof value === 'object' ? JSON.stringify(value) : value)}</dd>`).join('') + '</dl>'; }
 function warning(event, key) { const meta = event?.data?.capture?.[key]; return meta?.truncated ? `<div class="capture-warning">已截断 · 保留 ${meta.captured_chars} / ${meta.original_chars} 字符 · 上限 ${meta.limit}</div>` : ''; }
+function resourceKind(row) {
+  const mime = String(row.response?.data?.mimeType || '').split(';')[0].toLowerCase();
+  if (mime.startsWith('image/')) return 'Img';
+  const type = row.request?.data?.resource_type;
+  return ({ Image: 'Img', Media: 'Media', Font: 'Font', Script: 'JS', Stylesheet: 'CSS', Document: 'Doc' })[type] || 'XHR';
+}
 function renderDetail(row) {
   const box = $('net-detail'), scroll = box.querySelector('.detail-content')?.scrollTop || 0;
   const request = row.request?.data || {}, response = row.response?.data || {};
@@ -214,7 +221,9 @@ function renderDetail(row) {
     try { query = Object.fromEntries(new URL(row.url).searchParams); } catch (_) {}
     content = `<section><h3>Query String</h3>${Object.keys(query).length ? pairs(query) : '<span class="muted">无</span>'}</section><section><h3>请求体</h3>${warning(row.request, 'body')}<pre class="body-code">${esc(pretty(request.data) || '无')}</pre></section>`;
   }
-  if (state.detailTab === 'response') content = row.fail ? `<section><h3>请求失败</h3><pre class="body-code error-text">${esc(pretty(row.fail.data.err))}</pre></section>` : row.response ? `${warning(row.response, 'body')}<pre class="body-code">${esc(pretty(response.data) || '响应体为空')}</pre>` : '<div class="empty">等待响应</div>';
+  if (state.detailTab === 'response') content = row.fail ? `<section><h3>请求失败</h3><pre class="body-code error-text">${esc(pretty(row.fail.data.err))}</pre></section>` : row.response ? (typeof response.data === 'string' && response.data.startsWith('data:image/')
+      ? `${warning(row.response, 'body')}<section><h3>图片预览</h3><img class="image-preview" src="${esc(response.data)}" alt="响应图片"></section><details><summary>data URI</summary><pre class="body-code">${esc(response.data.slice(0, 200))}…</pre></details>`
+      : `${warning(row.response, 'body')}<pre class="body-code">${esc(pretty(response.data) || '响应体为空')}</pre>`) : '<div class="empty">等待响应</div>';
   if (state.detailTab === 'timing') content = pairs({ '请求时间': ts(eventTime(row.request || row.response || row.fail)), '响应时间': row.response || row.fail ? ts(eventTime(row.response || row.fail)) : '--', '总耗时': duration(row) === null ? '--' : Math.round(duration(row)) + ' ms', '已捕获响应体': bytes(textSize(response.data)), '请求 ID': row.id });
   box.innerHTML = `<div class="detail-heading"><button class="icon-btn detail-back" data-detail-action="close" aria-label="返回列表" data-tip="返回列表">${icon('arrow-left')}</button><div class="detail-url">${esc(row.url)}</div><button class="icon-btn" data-detail-action="close" aria-label="关闭详情" data-tip="关闭详情">${icon('x')}</button></div><div class="detail-tools"><button class="icon-btn" data-detail-action="url" aria-label="复制 URL" data-tip="复制 URL">${icon('link')}</button><button class="btn" data-detail-action="curl">${icon('copy')}cURL</button><button class="icon-btn" data-detail-action="body" aria-label="复制响应体" data-tip="复制响应体">${icon('copy')}</button><button class="icon-btn" data-detail-action="download" aria-label="下载响应体" data-tip="下载响应体">${icon('download')}</button></div><div class="detail-tabs">${Object.entries(tabs).map(([key, label]) => `<button class="detail-tab${state.detailTab === key ? ' active' : ''}" data-detail-tab="${key}">${label}</button>`).join('')}</div><div class="detail-content">${content}</div>`;
   box.querySelector('.detail-content').scrollTop = scroll;

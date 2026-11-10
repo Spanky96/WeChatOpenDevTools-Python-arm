@@ -64,7 +64,9 @@ function renderApps() {
     const status = (state.status.mps || {})[item.appid] || (isChiiTarget(item) ? { phase: 'offline' } : {});
     const version = (item.url.match(/\/wx[\da-f]+\/(\d+)\//) || [])[1];
     const web = isWebTarget(item);
-    return `<button class="app-item${state.selected === item.appid ? ' selected' : ''}" data-app="${esc(item.appid)}" aria-pressed="${state.selected === item.appid}"><span class="app-item-top">${icon(web ? 'globe-2' : 'app-window')}${web ? esc(hostname(item.url) || '网页') : version === '0' ? '真机调试' : '小程序会话'}</span><span class="app-item-sub" title="${esc(targetName(item))}">${esc(targetName(item))}</span><span class="app-item-bottom"><b class="dot ${status.agent_online ? 'on' : status.phase === 'offline' ? 'off' : 'wait'}"></b>${phaseName(status)}<span class="app-release">${web ? (isChiiTarget(item) ? 'Chii' : 'CDP') : '版本 ' + esc(version || '--')}</span></span></button>`;
+    const game = status.kind === 'game';
+    const sessionLabel = web ? esc(hostname(item.url) || '网页') : game ? '小游戏·受限通道' : version === '0' ? '真机调试' : '小程序会话';
+    return `<button class="app-item${state.selected === item.appid ? ' selected' : ''}" data-app="${esc(item.appid)}" aria-pressed="${state.selected === item.appid}"><span class="app-item-top">${icon(web ? 'globe-2' : 'app-window')}${sessionLabel}</span><span class="app-item-sub" title="${esc(targetName(item))}">${esc(targetName(item))}</span><span class="app-item-bottom"><b class="dot ${status.agent_online ? 'on' : status.phase === 'offline' ? 'off' : 'wait'}"></b>${phaseName(status)}<span class="app-release">${web ? (isChiiTarget(item) ? 'Chii' : 'CDP') : '版本 ' + esc(version || '--')}</span></span></button>`;
   };
   const mini = targets.filter(item => !isWebTarget(item));
   const web = targets.filter(isWebTarget);
@@ -119,7 +121,7 @@ function renderSession() {
   $('storage-tab').hidden = web;
   $('source-tab').hidden = web;
   if (web && ['storage', 'source'].includes(state.tab)) switchTab('network');
-  const notice = status.capture_legacy?.length ? '当前会话仍使用旧捕获钩子，重新打开该小程序后，新捕获上限和截断标记才会生效。' : status.reason && (!status.agent_online || web) ? status.reason : '';
+  const notice = status.capture_legacy?.length ? '当前会话仍使用旧捕获钩子，重新打开该小程序后，新捕获上限和截断标记才会生效。' : status.reason && (!status.agent_online || web || status.kind === 'game') ? status.reason : '';
   $('session-notice').textContent = notice;
   $('session-notice').classList.toggle('hidden', !notice);
   const paused = status.paused;

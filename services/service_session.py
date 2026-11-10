@@ -59,6 +59,32 @@ ws_ref = {}
 _loop = None
 _ctrl_queue = None  # asyncio.Queue of (req, done_event, result_box)
 
+# Mini-game (appType 4) shells: the WeApp renderer hosts page-frame.html and
+# the game logic runs inside an engine isolate (blob worker, isIsolateContext)
+# that the native WMPF debug bridge cannot address — no executionContextCreated,
+# no scriptParsed, and requestWillBeSent/responseReceived/webSocket payloads
+# are dropped natively (verified 2026-11-10 on 4.1.13.98 / AppEx 2.5.6.25561).
+# So game targets never expose a `wx` service context; hunting for one made
+# setup_targets retry forever ("等待 runtime 上下文"). Classify them up front
+# and stream only what the transport does return: shell console + network
+# lifecycle telemetry (request timings, WebSocket frame counts, no URLs).
+GAME_FRAME_RE = re.compile(r"^https://servicewechat\.com/(wx[0-9a-f]{16})/\d+/page-frame\.html")
+GAME_NOTE = "小游戏逻辑运行于引擎隔离上下文：原生调试桥仅回传壳层 Console 与网络生命周期（无 URL/Body）"
+GAME_FILTERED_URL = "(URL 被 WMPF 原生桥过滤)"
+GAME_FILTERED_WS = "wss://(WebSocket·URL 被原生桥过滤)"
+GAME_WS = {}       # appid -> {requestId: {"up": n, "down": n, "last": ts}}
+GAME_CONSOLE = {}  # appid -> {signature: last emit ts} — the game shell can
+# repeat identical trace lines (getFixedWindowSize resize loop) dozens of
+# times per second; collapsing them keeps the event store usable.
+
+
+def is_game_frame(target):
+    """True for the mini-game shell page: WeChat titles the game runtime
+    shell "GameIndex". The URL alone is not decisive — mini-program service
+    pages can also appear under page-frame.html (see test_debug_pipeline)."""
+    return (target.get("title") == "GameIndex"
+            and bool(GAME_FRAME_RE.match(target.get("url", ""))))
+
 
 def emit(rec):
     append_event(rec, path=EVENTS)
@@ -160,9 +186,12 @@ class Br:
         method, sid = message.get("method"), message.get("sessionId")
         params = message.get("params") or {}
         web_appid = SESSION_APPS.get(sid) or next((a for a, v in MP.items()
-                          if v.get("kind") == "web" and v.get("sid") == sid), None)
+                          if v.get("kind") in ("web", "game") and v.get("sid") == sid), None)
         if web_appid:
-            self._emit_web_event(web_appid, method, params)
+            if MP.get(web_appid, {}).get("kind") == "game":
+                self._emit_game_event(web_appid, method, params)
+            else:
+                self._emit_web_event(web_appid, method, params)
         if method == "Runtime.executionContextCreated":
             context = params.get("context") or {}
             if context.get("id") is not None:
@@ -245,6 +274,60 @@ class Br:
             emit({"t": now, "appid": appid, "type": "fail",
                   "data": {"id": params.get("requestId"),
                            "err": params.get("errorText", "network request failed")}})
+
+    @classmethod
+    def _emit_game_event(cls, appid, method, params):
+        """Mini-game shell telemetry: console flows whole (with identical-line
+        collapsing); network arrives as lifecycle events only (URLs/payloads
+        are stripped by the native bridge), so requests become timing rows and
+        WebSocket activity becomes counters."""
+        now = time.time()
+        if method == "Runtime.consoleAPICalled":
+            signature = json.dumps([params.get("type", "log"),
+                                    [cls._remote_value(arg)
+                                     for arg in params.get("args", [])[:4]]],
+                                   ensure_ascii=False)
+            seen = GAME_CONSOLE.setdefault(appid, {})
+            if now - seen.get(signature, 0.0) < 5.0:
+                return
+            seen[signature] = now
+            if len(seen) > 256:
+                for key, ts in list(seen.items()):
+                    if now - ts >= 5.0:
+                        seen.pop(key, None)
+        if method in ("Runtime.consoleAPICalled", "Runtime.exceptionThrown"):
+            cls._emit_web_event(appid, method, params)
+            return
+        if method == "Network.loadingFinished":
+            request_id = str(params.get("requestId") or "")
+            if not request_id:
+                return
+            emit({"t": now, "appid": appid, "type": "request",
+                  "data": {"id": request_id, "url": GAME_FILTERED_URL,
+                           "method": "--", "header": {}, "api": "game"}})
+            emit({"t": now, "appid": appid, "type": "response",
+                  "data": {"id": request_id, "url": GAME_FILTERED_URL,
+                           "status": "完成", "header": {},
+                           "data": f"encoded {params.get('encodedDataLength', 0)} bytes"}})
+        elif method in ("Network.webSocketFrameSent", "Network.webSocketFrameReceived"):
+            request_id = str(params.get("requestId") or "")
+            if not request_id:
+                return
+            slots = GAME_WS.setdefault(appid, {})
+            slot = slots.setdefault(request_id, {"up": 0, "down": 0, "last": 0.0})
+            slot["up" if method.endswith("FrameSent") else "down"] += 1
+            if now - slot["last"] < 4:
+                return
+            slot["last"] = now
+            row_id = "ws:" + request_id
+            emit({"t": now, "appid": appid, "type": "request",
+                  "data": {"id": row_id, "url": GAME_FILTERED_WS,
+                           "method": "WS", "header": {}}})
+            emit({"t": now, "appid": appid, "type": "response",
+                  "data": {"id": row_id, "url": GAME_FILTERED_WS,
+                           "status": "活跃", "header": {},
+                           "data": f"↑{slot['up']} ↓{slot['down']} 帧"}})
+
     async def _on_event(self, m):
         sid = m.get("sessionId")
         appid = next((a for a, v in MP.items() if v["sid"] == sid), None)
@@ -302,9 +385,10 @@ class Br:
 
 
 async def eval_js(br, sid, ctx, expr, timeout=8):
-    ev = await br.cmd("Runtime.evaluate", sid, timeout=timeout,
-                      expression=expr, contextId=ctx,
-                      returnByValue=True, silent=True)
+    params = {"expression": expr, "returnByValue": True, "silent": True}
+    if ctx is not None:
+        params["contextId"] = ctx   # game shells evaluate in the default context
+    ev = await br.cmd("Runtime.evaluate", sid, timeout=timeout, **params)
     if isinstance(ev, dict) and "_err" in ev:
         return None
     if isinstance(ev, dict) and "result" in ev:
@@ -351,12 +435,13 @@ def app_status(appid, target_id=None):
     diag = DIAGNOSTICS.get(appid, {})
     retry = FAILED_CTX.get(target_id, {})
     is_web = str(appid).startswith("web:")
-    online = (is_web and bool(value)) or ONLINE.get(appid, 0) > now - 30
+    kind = value.get("kind") or ("web" if is_web else "mini")
+    online = (bool(value) and kind in ("web", "game")) or ONLINE.get(appid, 0) > now - 30
     phase = "online" if online else diag.get("phase", "discovered")
     if value and not online:
         phase = "connecting" if now - diag.get("since", now) < 15 else "offline"
     return {**diag, "phase": phase, "agent_online": online,
-            "kind": "web" if is_web else "mini",
+            "kind": kind,
             "context_id": value.get("ctx"),
             "agent_version": HUB_VERSION.get(appid) or value.get("agent_version"),
             "last_event_at": LAST_EVENT.get(appid), "heartbeat_at": ONLINE.get(appid),
@@ -401,7 +486,9 @@ async def setup_targets(br):
                 value = MP[appid]
                 if not value.pop("reconnect_requested", False):
                     continue
-                if is_web:
+                if is_web or value.get("kind") == "game":
+                    # Web/game targets have no injected agent to reconnect —
+                    # detach and re-attach a fresh session instead.
                     MP.pop(appid, None)
                     SESSION_APPS.pop(value["sid"], None)
                     await br.cmd("Target.detachFromTarget",
@@ -433,6 +520,28 @@ async def setup_targets(br):
             sid = a.get("sessionId") if isinstance(a, dict) else None
         if not sid:
             retry_later(appid, t["targetId"], None, "无法附加目标")
+            continue
+        if is_game_frame(t):
+            # Mini-game shell: no `wx` context ever appears here (the game
+            # logic runs in an engine isolate the native bridge hides), so
+            # register immediately instead of hunting contexts forever.
+            SESSION_APPS[sid] = appid
+            MP[appid] = {"appid": appid, "kind": "game", "sid": sid, "ctx": None,
+                         "targetId": t["targetId"], "scripts": {}, "paused": None,
+                         "topFrame": None, "bps": {}, "fails": 0, "dbg": False,
+                         "agent_version": None, "capture_legacy": [],
+                         "title": t.get("title") or "GameIndex",
+                         "url": t.get("url", "")}
+            FAILED_CTX.pop(t["targetId"], None)
+            GAME_WS.pop(appid, None)
+            await br.cmd("Runtime.enable", sid, timeout=5)
+            await br.cmd("Network.enable", sid, timeout=5)
+            DIAGNOSTICS[appid] = {"phase": "online", "since": time.time(),
+                                  "reason": GAME_NOTE}
+            emit({"t": time.time(), "appid": appid, "type": "attached",
+                  "data": {"debugger": False, "kind": "game"}})
+            print(f"[sess] game shell attached (limited transport) -> {appid}",
+                  flush=True)
             continue
         if is_web:
             SESSION_APPS[sid] = appid
@@ -956,7 +1065,7 @@ async def run_session(port):
                     continue
                 last_poll = time.monotonic()
                 for appid in list(MP):
-                    if MP[appid].get("kind") == "web":
+                    if MP[appid].get("kind") in ("web", "game"):
                         continue
                     if ONLINE.get(appid, 0) > time.time() - 30:
                         continue

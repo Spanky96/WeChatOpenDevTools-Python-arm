@@ -21,6 +21,10 @@
 
 网页使用 JavaScript 实现部分调试协议的 Chii，并非原生 Chrome CDP。它不能补录注入前的请求，也不提供完整浏览器网络栈。Sources 标签可见不代表原生断点可用。严格 CSP、跨进程 iframe 和其他微信版本尚未验证。
 
+### 小游戏（appType 4）当前边界
+
+小游戏会被自动识别（标题 `GameIndex` 的 `page-frame.html` 目标）并显示为「小游戏·受限通道」，不再无限重试，但其网络抓取**受限**：游戏逻辑运行在 `WeApp` 渲染器（`--wmpf-render-type=2 --wmpf-appid=…`）的引擎隔离上下文中，原生 WMPF 调试桥对该上下文既不派发 `executionContextCreated`/`scriptParsed`，也会丢弃 `Network.requestWillBeSent`、`Network.responseReceived` 与 WebSocket 帧载荷（2026-11-10 在 4.1.13.98 实测）。因此当前可回传：壳层 Console、请求完成时机/字节数、WebSocket 帧计数；**URL、请求/响应体暂不可得**。抓取完整小游戏网络需要下一步在原生桥侧打通事件白名单或隔离上下文寻址。
+
 ## 版本支持
 
 | 系统 / 微信版本 | 支持情况 |

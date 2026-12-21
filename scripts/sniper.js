@@ -9,6 +9,9 @@
 //  - flue AppendSwitch(wmpf-appid, value) -> value replaced by target appid,
 //    so a remote-debug session launched for YOUR appid actually spawns and
 //    debugs ANY mini-program you name.
+//
+// Native offsets come from PROFILE.sniper, a JSON literal prepended by
+// services/sniper.py from configs/versions.json for the running WeChat build.
 function readCStringSafe(p) {
     try { return p.readCString(); } catch (e) { return null; }
 }
@@ -33,12 +36,15 @@ function readLibcxxString(p) {
 var module = Process.findModuleByName('WeChatAppEx Framework');
 if (!module) {
     send("[-] WeChatAppEx Framework not found");
+} else if (typeof PROFILE === 'undefined' || !PROFILE.sniper) {
+    send("[-] sniper PROFILE missing; refusing to hook stale offsets");
 } else {
     var base = module.base;
+    var S = PROFILE.sniper;
     var swapAppid = null;
 
     // ---- 1. versionType read force (dev mode)
-    Interceptor.attach(base.add(0x564DB00), {
+    Interceptor.attach(base.add(S.JsonGetIntFunc), {
         onEnter: function (args) {
             this.force = false;
             try {
@@ -57,9 +63,6 @@ if (!module) {
     // These switches affect renderer startup, but render-type=1 alone does
     // not publish a CDP target. Mini-program debugging still depends on its
     // native bridge; webpage target discovery has not been verified.
-    // enable-chrome-inspector additionally makes the spawner pass
-    // --remote-debugging-port=62168 to a special child (fixed WeChat port,
-    // discovered 2026-10-18 at 0x540de64 / 0x540e75c).
     // export-wxpkg-content / use-debug-wxpkg experiment: may dump decrypted
     // base-library wxpkg (V1MMWX) to disk.
     var FORCE_SWITCHES = {
@@ -68,7 +71,7 @@ if (!module) {
         "export-wxpkg-content": 1,
         "use-debug-wxpkg": 1,
     };
-    Interceptor.attach(base.add(0x8C2730), {
+    Interceptor.attach(base.add(S.HasSwitchFunc), {
         onEnter: function (args) {
             this.force = false;
             try {
@@ -84,7 +87,7 @@ if (!module) {
     });
 
     // ---- 3. debug bools
-    Interceptor.attach(base.add(0xF1ADB8), {
+    Interceptor.attach(base.add(S.JsonGetBoolFunc), {
         onEnter: function (args) {
             this.force = false;
             try {
@@ -106,7 +109,7 @@ if (!module) {
     });
 
     // ---- 4. child cmdline inspect switches
-    var appendSwitchFlue = new NativeFunction(base.add(0x1928DB4), 'void',
+    var appendSwitchFlue = new NativeFunction(base.add(S.FlueAppendSwitchFunc), 'void',
         ['pointer', 'pointer', 'uint64', 'pointer', 'pointer']);
     var INSPECT_SWITCHES = ["xweb-enable-inspect", "enable-vconsole",
                              "auto-launch-devtools",
@@ -114,7 +117,7 @@ if (!module) {
     // Preserve the existing mini-program debug setup. This does not establish
     // that multitab web pages register with or appear in the debug bridge.
     var RENDER_TYPE_OVERRIDE = "1";
-    Interceptor.attach(base.add(0x525721C), {
+    Interceptor.attach(base.add(S.CmdlineBuilderFunc), {
         onEnter: function (args) { this.builder = args[1]; },
         onLeave: function (retval) {
             if (!this.builder || this.builder.isNull()) return;
@@ -133,7 +136,7 @@ if (!module) {
     });
 
     // ---- 5. OPTIONAL appid swap on debug spawns
-    Interceptor.attach(base.add(0x1928DB4), {   // flue AppendSwitch
+    Interceptor.attach(base.add(S.FlueAppendSwitchFunc), {   // flue AppendSwitch
         onEnter: function (args) {
             if (!swapAppid) return;
             try {
@@ -151,7 +154,7 @@ if (!module) {
     // WeChat appends wmpf-render-type=0 for ordinary renderers. Rewriting it
     // changes renderer startup mode; it does not prove an inspector endpoint
     // or browser-level target is created.
-    Interceptor.attach(base.add(0x1928DB4), {   // flue AppendSwitch (value form)
+    Interceptor.attach(base.add(S.FlueAppendSwitchFunc), {   // flue AppendSwitch (value form)
         onEnter: function (args) {
             try {
                 if (args[1].readCString() !== "wmpf-render-type") return;
@@ -168,11 +171,11 @@ if (!module) {
 
     // ---- 8. render-type rewrite at the Chromium AppendSwitch source.
     // Web/multitab renderers get --wmpf-render-type via the Chromium
-    // AppendSwitch (0x93016E0), NOT the flue builder, and it OVERWRITES the
-    // value hook #4 appended. Keep the experimental 0 -> 1 rewrite, while
-    // treating it only as a renderer-mode change until a real web target is
-    // observed through Target.getTargets.
-    Interceptor.attach(base.add(0x93016E0), {
+    // AppendSwitch, NOT the flue builder, and it OVERWRITES the value hook #4
+    // appended. Keep the experimental 0 -> 1 rewrite, while treating it only
+    // as a renderer-mode change until a real web target is observed through
+    // Target.getTargets.
+    Interceptor.attach(base.add(S.ChromiumAppendSwitchFunc), {
         onEnter: function (args) {
             try {
                 if (args[1].readCString() !== "wmpf-render-type") return;
@@ -260,5 +263,5 @@ if (!module) {
         recv("swap", onMessage);
     });
 
-    send("[+] sniper armed (stable hooks + appid swap ready)");
+    send("[+] sniper armed (profile " + PROFILE.version_id + ")");
 }

@@ -24,11 +24,36 @@ import psutil
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from services.version_config import get_version
+from services.version_config import load_versions
+from services.wechat_detect import detect_flow
+
+H5_REQUIRED_KEYS = ('client_version', 'architecture', 'framework', 'arm64_sha256',
+                    'frame_vtable', 'core_frame_vtable', 'dom_window_vtable',
+                    'execute_script', 'execute_slot', 'pointer_cage_mask',
+                    'execute_fingerprint')
+
+
+class UnsupportedBuild(RuntimeError):
+    """The running WeChat build has no web-injection profile (not transient)."""
 
 
 def load_profile():
-    return get_version('f2641d62')['h5']
+    """H5 profile of the running WeChat build; partial profiles are refused
+    (a missing vtable offset would inject wild pointers, not just fail)."""
+    build = detect_flow()
+    if build['flow'] != 'new':
+        raise UnsupportedBuild('当前微信版本不运行原生网页服务')
+    version = build.get('version')
+    versions = load_versions()
+    profile = versions.get(version, {}).get('h5') if version else None
+    label = versions.get(version, {}).get('version') or version or '?'
+    if not profile:
+        raise UnsupportedBuild(f'微信 {label} 的网页自动注入尚未适配，未启动网页服务')
+    missing = [key for key in H5_REQUIRED_KEYS if not profile.get(key)]
+    if missing:
+        raise UnsupportedBuild(f'微信 {label} 的网页注入配置不完整'
+                               f'（缺少 {len(missing)} 项锚点），未启动网页服务')
+    return profile
 
 
 def arm64_digest(path):
@@ -208,6 +233,17 @@ def run(port=8780, scan_interval=5):
                 signal.signal(sig, handler)
 
 
+def _record_failure(port, reason, unsupported=False):
+    """Leave a startup error where the dashboard can read it instead of URLError."""
+    try:
+        (Path('/tmp/wechat_rea') / 'h5_status.json').write_text(json.dumps({
+            'running': False, 'pid': os.getpid(), 'port': port, 'updated_at': time.time(),
+            'reason': reason, 'unsupported': unsupported,
+            'build': (detect_flow() or {}).get('version')}))
+    except (OSError, RuntimeError):
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8780)
@@ -216,7 +252,12 @@ def main():
         parser.error('--port must be 1024..65535')
     try:
         run(options.port)
+    except UnsupportedBuild as exc:
+        _record_failure(options.port, str(exc), unsupported=True)
+        print(f'[H5] {exc}', file=sys.stderr)
+        return 1
     except (RuntimeError, OSError) as exc:
+        _record_failure(options.port, str(exc))
         print(f'[H5] {exc}', file=sys.stderr)
         return 1
     return 0

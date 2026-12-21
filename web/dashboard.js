@@ -79,7 +79,7 @@ function renderApps() {
   $('service-h5').title = h5.online ? 'Chii ' + h5.version : h5.reason || '网页服务未启动';
   $('h5-service-label').textContent = h5.reason || (h5.online ? `网页在线 · ${h5.targets?.length || 0}` : '网页服务未连接');
   $('h5-service-label').title = h5.reason || '';
-  $('start-h5').hidden = !!h5.online;
+  $('start-h5').hidden = !!h5.online || h5.available === false;
   $('start-h5').disabled = false;
   $('start-h5').title = h5.reason || '启动网页服务';
   const bridgeUp = state.status.bridge_state === 'up';
@@ -360,9 +360,21 @@ async function poll() {
   let backlog = false;
   try {
     const status = await api('/api/status');
+    if (status.reason) {
+      state.selectedH5 = null;
+      state.selected = null;
+    }
     state.status = { targets: [], mps: {}, ...status };
     if (status.capture_settings) state.settings = { ...state.settings, ...status.capture_settings };
     renderApps();
+    if (status.reason) {
+      $('session-notice').textContent = status.reason;
+      $('session-notice').classList.remove('hidden');
+      $('connection-label').textContent = status.reason;
+      $('connection-dot').className = 'dot wait';
+      state.sync = '已暂停';
+      return;
+    }
     for (let batch = 0; batch < 5; batch++) {
       const query = new URLSearchParams({ paged: '1', limit: '200', since: String(state.since) });
       if (state.cursor) query.set('cursor', state.cursor);

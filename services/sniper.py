@@ -15,7 +15,7 @@ Workflow for debugging ANY mini-program:
 import fcntl
 import os
 import signal
-import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -29,16 +29,39 @@ HOOK = os.path.join(ROOT, "scripts", "sniper.js")
 SWAP_FILE = "/tmp/wechat_rea/swap_appid"
 
 
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from services import wechat_detect
+from services.version_config import load_versions
+
+
 def find_main():
-    out = subprocess.run(["ps", "ax", "-o", "pid,command"],
-                         capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        if "MacOS/WeChatAppEx" not in line or "grep" in line or "--type=" in line:
-            continue
-        if "crashpad" in line:
-            continue
-        return int(line.strip().split()[0])
-    return None
+    # A client restart can occur before the parent notices a build change.
+    build = wechat_detect.detect_flow()
+    return build['pid'] if build['flow'] == 'new' else None
+
+
+def current_profile():
+    """Address profile of the running build, or None when it has none.
+
+    Hooking a build with another build's offsets crashes the browser process,
+    so an unknown or partial profile means "do not attach".
+    """
+    build = wechat_detect.detect_flow()
+    version = build.get('version')
+    profile = load_versions().get(version) if build['flow'] == 'new' else None
+    if not profile or not profile.get('sniper'):
+        return None
+    injected = {'version_id': version, 'sniper': profile['sniper']}
+    if profile.get('direct'):
+        injected['direct'] = profile['direct']
+    return injected
+
+
+def render_hook(profile, path):
+    """Script source preceded by its profile as a JSON literal."""
+    with open(path, encoding='utf-8') as source:
+        return 'var PROFILE = %s;\n%s' % (json.dumps(profile), source.read())
 
 
 def read_swap():
@@ -95,11 +118,8 @@ def main():
         print("[sniper] another instance holds the lock, exiting", flush=True)
         return
 
-    code = open(HOOK).read()
+    direct_mode = os.environ.get("WECHAT_DEBUG_MODE") == "direct"
     direct_code = None
-    if os.environ.get("WECHAT_DEBUG_MODE") == "direct":
-        with open(os.path.join(ROOT, "scripts", "direct_transport.js")) as source:
-            direct_code = source.read()
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
@@ -130,6 +150,9 @@ def main():
             if pid and session_obj is None:
                 s = None
                 try:
+                    profile = current_profile()
+                    if profile is None:
+                        raise RuntimeError("no address profile for this WeChat build")
                     s = frida.attach(pid)
                     # The browser process can be visible for several seconds
                     # before the Framework image arrives. Keep the session
@@ -139,7 +162,7 @@ def main():
                         raise RuntimeError("Framework not loaded yet")
                     detached = threading.Event()
                     s.on("detached", lambda *_, event=detached: event.set())
-                    script = s.create_script(code)
+                    script = s.create_script(render_hook(profile, HOOK))
                     def _on_msg(m, d, pid=pid):
                         payload = m.get("payload")
                         if isinstance(payload, str) and payload.startswith("[netreq] "):
@@ -154,7 +177,11 @@ def main():
                     script.on("message", _on_msg)
                     script.load()
                     direct = None
-                    if direct_code:
+                    if direct_mode:
+                        if 'direct' not in profile:
+                            raise RuntimeError("build profile has no direct transport")
+                        direct_code = render_hook(
+                            profile, os.path.join(ROOT, "scripts", "direct_transport.js"))
                         ready, rejected = threading.Event(), threading.Event()
                         def on_direct(message, data):
                             _on_msg(message, data)

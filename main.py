@@ -2,18 +2,16 @@
 """WeChat mini-program and H5 DevTools launcher with one dashboard.
 
 Detects the running WeChat build and picks the flow automatically:
-  4.x (WeChatAppEx Electron)  -> sniper + direct transport (default mode,
-                                 no WeChat DevTools IDE needed) + H5 + dashboard
+  4.x (WeChatAppEx Electron)  -> 8777 dashboard, sniper + direct transport
+                                 (default, no WeChat DevTools IDE) + H5
   pre-4.x (3.8.x)             -> legacy address-table hook (the old flow)
-
-Auto-manages the matching daemons. Open http://127.0.0.1:8777/ after starting.
+  unrecognized build          -> dashboard stays up in status-only mode
 
 Usage:
-  python3 main.py                 # 先启动微信；自动检测版本，4.x 默认 direct 模式
-  python3 main.py --mode bridge   # 4.x 走微信开发者工具真机调试桥
-  python3 main.py -p <pid>        # 对指定 WeChatAppEx pid 一次性老版注入
+  python3 main.py                 # start WeChat first; the build picks the flow
+  python3 main.py --mode bridge   # 4.x via the WeChat DevTools remote-debug bridge
+  python3 main.py -p <pid>        # one-shot legacy injection for a given pid
 """
-import argparse
 import asyncio
 import json
 import os
@@ -26,17 +24,16 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import websockets
-
+from services.launcher_options import DEFAULT_CHII, DEFAULT_DASHBOARD, parse_options
 from services import wechat_detect
 from services import h5_dashboard
 from services.version_config import get_version
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(ROOT, "web")
-DASHBOARD_PORT = 8777
+DASHBOARD_PORT = DEFAULT_DASHBOARD
 GATEWAY_PORT = 9333
-H5_PORT = 8780
+H5_PORT = DEFAULT_CHII
 
 LOGDIR = ("/Users/yangyiming/Library/Application Support/微信开发者工具/"
           "d1e8765721a6c23d43b14c95b1843e6b/WeappLog/logs")
@@ -49,7 +46,8 @@ MANAGER_PID_FILE = "/tmp/wechat_rea/main.pid"
 
 # services per WeChat flow — the other flow's children are retired on switch
 FLOW_CHILDREN = {"new": ("sniper", "gateway", "sess", "direct", "h5"),
-                 "legacy": ("legacy",)}
+                 "legacy": ("legacy",),
+                 "waiting": (), "unsupported": ()}
 FLOW_STATE = {"flow": "new", "version": None, "pid": None}
 
 # --- process management ---
@@ -61,7 +59,7 @@ _h5_retry_at = 0
 
 def spawn(name, script, *args):
     """Start a child process if not already running (logs to files)."""
-    if name in _children and _children[name].poll() is None:
+    if _manage_stop.is_set() or (name in _children and _children[name].poll() is None):
         return False
     cmd = [sys.executable, "-u", os.path.join(ROOT, script)] + list(args)
     os.makedirs("/tmp/wechat_rea", exist_ok=True)
@@ -72,13 +70,25 @@ def spawn(name, script, *args):
     return True
 
 
+def inactive_reason(flow):
+    if flow == 'waiting':
+        return '等待微信启动应用进程，尚未启动调试服务。'
+    return '当前微信版本不支持自动调试，未启动任何调试服务。'
+
+
 def ensure_h5_service(force=False):
     global _h5_retry_at
+    if FLOW_STATE['flow'] != 'new' or _manage_stop.is_set():
+        return {'ok': False, 'error': inactive_reason(FLOW_STATE['flow'])}
     with _h5_launch_lock:
         if force:
             h5_dashboard.launch_config.cache_clear()
-        if h5_dashboard.snapshot(H5_PORT)['online']:
+        state = h5_dashboard.snapshot(H5_PORT)
+        if state['online']:
             return {'ok': True, 'started': False}
+        if state.get('unsupported') and state.get('build') == FLOW_STATE.get('version'):
+            # The running build has no web-injection profile: retrying cannot help.
+            return {'ok': False, 'error': state['reason'], 'unsupported': True}
         if not force and time.monotonic() < _h5_retry_at:
             return {'ok': False, 'error': '网页服务等待重试'}
         python, reason = h5_dashboard.launch_config()
@@ -90,11 +100,18 @@ def ensure_h5_service(force=False):
 
 
 def dashboard_status():
+    build = FLOW_STATE
+    if build['flow'] != 'new':
+        reason = inactive_reason(build['flow'])
+        return {'flow': build['flow'], 'wechat_version': build.get('version'),
+                'targets': [], 'mps': {}, 'bridge_state': 'offline', 'reason': reason,
+                'sniper': False, 'gateway': False, 'sess': False,
+                'h5': {'online': False, 'targets': [], 'available': False, 'reason': reason}}
     result = asyncio.run(get_targets_cached())
     h5 = h5_dashboard.snapshot(H5_PORT)
     _, install_reason = h5_dashboard.launch_config()
-    h5['available'] = h5['online'] or not install_reason
-    if not h5['online'] and install_reason:
+    h5['available'] = h5['online'] or (not install_reason and not h5.get('unsupported'))
+    if not h5['online'] and install_reason and not h5.get('reason'):
         h5['reason'] = install_reason
     mps = dict(result.get('mps', {}))
     for target in h5['targets']:
@@ -302,43 +319,6 @@ async def get_targets_cached():
     return data
 
 
-async def get_targets():
-    port = find_bridge_port()
-    if not port:
-        return {"bridge": None, "targets": []}
-    try:
-        async with websockets.connect(f"ws://127.0.0.1:{port}",
-                                       open_timeout=2, max_size=2**22) as ws:
-            await ws.send(json.dumps({"id": 1, "method": "Target.getTargets"}))
-            while True:
-                d = json.loads(await asyncio.wait_for(ws.recv(), timeout=4))
-                if d.get("id") == 1:
-                    infos = d.get("result", {}).get("targetInfos", [])
-                    pages = []
-                    for t in infos:
-                        if t.get("type") != "page":
-                            continue
-                        url = t.get("url", "")
-                        if "servicewechat.com" in url and "wx" in url:
-                            m = re.search(r"(wx[0-9a-f]{16})", url)
-                            pages.append({
-                                "appid": m.group(1) if m else "?",
-                                "url": url[:80],
-                                "targetId": t["targetId"],
-                            })
-                        elif url.startswith("http") and "servicewechat" not in url:
-                            pages.append({
-                                "appid": "web:" + str(t["targetId"]),
-                                "kind": "web",
-                                "title": t.get("title") or "网页",
-                                "url": url[:80],
-                                "targetId": t["targetId"],
-                            })
-                    return {"bridge": port, "targets": pages}
-    except Exception:
-        return {"bridge": port, "targets": []}
-
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -353,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if FLOW_STATE['flow'] != 'new' or _manage_stop.is_set():
+            return self._json({'ok': False, 'error': inactive_reason(FLOW_STATE['flow'])})
         if self.path.split('?')[0] == '/api/h5/start':
             self._json(ensure_h5_service(force=True))
             return
@@ -376,6 +358,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/api/status":
             self._json(dashboard_status())
+        elif path.startswith('/api/') and (FLOW_STATE['flow'] != 'new' or _manage_stop.is_set()):
+            self._json({'ok': False, 'error': inactive_reason(FLOW_STATE['flow'])})
         elif path == "/api/events":
             import urllib.parse
             qs = urllib.parse.parse_qs(self.path.split("?", 1)[1]
@@ -585,6 +569,10 @@ def _spawn_flow(flow):
     if flow == "legacy":
         spawn("legacy", "services/legacy_inject.py")
         return
+    if flow != "new":
+        # waiting: no WeChatAppEx yet; unsupported: build has no address
+        # profile — hooking with foreign offsets crashes the process.
+        return
     ensure_h5_service()
     if os.environ.get("WECHAT_DEBUG_MODE") == "direct":
         spawn("direct", "services/wmpf_direct.py")
@@ -609,22 +597,18 @@ def _retire_children(names):
 
 
 def auto_manage():
-    """Background thread: run the service stack for the detected WeChat build.
-
-    Re-detects every cycle so a WeChat upgrade/restart mid-session switches
-    flows (and service sets) without a launcher restart.
-    """
-    global FLOW_STATE
-    flow = FLOW_STATE["flow"]
+    """Never reuse a native manager for an opt-in session after a client upgrade."""
+    global FLOW_STATE, _targets_cache
     while not _manage_stop.is_set():
         detected = wechat_detect.detect_flow()
-        if detected != FLOW_STATE:
+        previous = FLOW_STATE
+        if detected != previous:
             FLOW_STATE = detected
-        if detected["flow"] != flow:
-            print(f"[管理] 微信版本变化：流程 {flow} -> {detected['flow']}"
-                  f"（版本 {detected['version']}）", flush=True)
-            _retire_children(FLOW_CHILDREN[flow])
-            flow = detected["flow"]
+            _targets_cache = {'ts': 0.0, 'data': None}
+            _retire_children(FLOW_CHILDREN.get(previous['flow'], ()))
+        flow = detected['flow']
+        if detected != previous and flow in ('waiting', 'unsupported'):
+            print(inactive_reason(flow), flush=True)
         _spawn_flow(flow)
         _manage_stop.wait(5)
 
@@ -736,8 +720,11 @@ def run_dashboard(detect):
     manager.start()
     try:
         print(f"\n  Dashboard: http://127.0.0.1:{DASHBOARD_PORT}/\n")
-        print("  小程序 + 网页服务自动托管\n")
-        server.serve_forever()
+        if detect['flow'] != 'new':
+            print(inactive_reason(detect['flow']), flush=True)
+        server.timeout = 0.5
+        while not _manage_stop.is_set():
+            server.handle_request()
     except KeyboardInterrupt:
         pass
     finally:
@@ -775,49 +762,28 @@ def _resolve_mode(parser, requested):
 
 
 def main(argv=None):
-    global H5_PORT
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--web-port", type=int, default=8780,
-                        help="网页 Chii 服务端口（默认 8780）")
-    parser.add_argument("--mode", choices=("direct", "bridge"), default=None,
-                        help="仅 4.x 生效：direct（默认，无需微信开发者工具）/"
-                             "bridge（真机调试桥）")
-    parser.add_argument("-p", "--pid", type=int, metavar="PID",
-                        help="对指定 WeChatAppEx pid 一次性老版注入"
-                             "（跳过自动检测）")
-    parser.add_argument("--version", metavar="ID",
-                        help="配合 -p 使用：指定老版配置标识（如 13080712）")
-    options = parser.parse_args(argv)
-    if not 1024 <= options.web_port <= 65535 or options.web_port in (8777, 8778, 9333, 9422):
-        parser.error("--web-port 必须为 1024..65535，且不能占用其他调试服务端口")
+    global H5_PORT, DASHBOARD_PORT
+    parser, options = parse_options(argv, __doc__)
     H5_PORT = options.web_port
-    os.environ["WECHAT_DEBUG_MODE"] = _resolve_mode(parser, options.mode)
-
+    DASHBOARD_PORT = options.dashboard_port
     if options.pid:
-        version = options.version or wechat_detect.extract_version_id(
-            wechat_detect.command_for_pid(options.pid),
-            wechat_detect.all_known_ids())
-        if not version:
-            parser.error(f"无法识别 pid {options.pid} 的微信版本，"
-                         "请用 --version 指定配置标识")
-        if options.mode:
-            print("[提示] 老版流程不使用 --mode")
+        cmd = wechat_detect.command_for_pid(options.pid)
+        version = wechat_detect.extract_version_id(cmd, wechat_detect.all_known_ids())
+        if version not in wechat_detect.legacy_version_ids() or (
+                options.version is not None and options.version != version):
+            parser.error('指定进程不是匹配的旧版微信，不能覆盖检测结果')
         stop_previous_manager()
         cleanup_stale_services()
-        run_legacy_inline(options.pid, version)
-        return
+        return run_legacy_inline(options.pid, version)
 
     detect = wait_for_wechat()
-    pretty = _pretty_wechat_version(
-        detect["version"], wechat_detect.command_for_pid(detect["pid"]))
+    os.environ["WECHAT_DEBUG_MODE"] = _resolve_mode(parser, options.mode)
     if detect["flow"] == "legacy":
-        if options.mode:
-            print("[提示] 老版流程不使用 --mode，也不启动 Dashboard")
+        pretty = _pretty_wechat_version(
+            detect["version"], wechat_detect.command_for_pid(detect["pid"]))
         stop_previous_manager()
         cleanup_stale_services()
-        run_legacy_inline(detect["pid"], detect["version"], pretty)
-        return
-    print(f"[+] 检测到微信 {pretty}（{detect['version']}）→ 新版流程")
+        return run_legacy_inline(detect["pid"], detect["version"], pretty)
     run_dashboard(detect)
 
 

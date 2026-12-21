@@ -95,6 +95,26 @@ def is_game_frame(target):
             and bool(GAME_FRAME_RE.match(target.get("url", ""))))
 
 
+# The browser's page list mixes pages the user opened with WeChat-internal
+# shells: prewarmed mini-program shells ("preload-N") and the mini-game
+# third-screen helper. They appear whenever any applet opens a debug bridge
+# and are never something to debug, so they are left out of the target list.
+INTERNAL_PAGE_RE = re.compile(
+    r"^https://(?:servicewechat\.com/preload-\d+/"
+    r"|game\.weixin\.qq\.com/cgi-bin/h5/static/main-window/thirdscreen)")
+
+
+def is_internal_page(target):
+    return bool(INTERNAL_PAGE_RE.match(target.get("url", "")))
+
+
+def debuggable_pages(targets):
+    """Page targets worth a session: real http(s) pages, without shells."""
+    return [t for t in targets
+            if t.get("type") == "page" and t.get("url", "").startswith("http")
+            and not is_internal_page(t)]
+
+
 def emit(rec):
     append_event(rec, path=EVENTS)
 
@@ -668,8 +688,7 @@ async def setup_targets(br):
         raise ConnectionError("bridge getTargets failed — reconnect")
     global TARGETS_CACHE
     TARGETS_CACHE = r.get("targetInfos", [])
-    pages = [t for t in TARGETS_CACHE
-             if t.get("type") == "page" and t.get("url", "").startswith("http")]
+    pages = debuggable_pages(TARGETS_CACHE)
     seen = set()
     for t in pages:
         am = re.search(r"(wx[0-9a-f]{16})", t.get("url", ""))
@@ -1145,9 +1164,7 @@ class CtrlHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.split("?")[0] == "/status":
-            page_targets = [t for t in TARGETS_CACHE if t.get("type") == "page"
-                            and t.get("url", "").startswith("http")]
-            descriptors = [target_descriptor(t) for t in page_targets]
+            descriptors = [target_descriptor(t) for t in debuggable_pages(TARGETS_CACHE)]
             self._json({"bridge_state": BRIDGE["state"],
                         "bridge_port": BRIDGE["port"],
                         "debug_mode": os.environ.get("WECHAT_DEBUG_MODE", "bridge"),

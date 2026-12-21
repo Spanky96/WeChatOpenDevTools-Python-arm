@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from collections import Counter
 import json
+import subprocess
 import urllib.request
 import zlib
 
@@ -63,7 +64,10 @@ def decode_frame(raw):
         raise ValueError("payload size mismatch")
     payload = None
     if frame.category in ("chromeDevtools", "chromeDevtoolsResult"):
-        payload = json.loads(ChromeDevtoolsResult.FromString(data).payload)
+        text = ChromeDevtoolsResult.FromString(data).payload
+        # The native filter hides internal events with an empty payload
+        # (4.2.1; 4.1.13 sent "{}"). Both shapes mean "hidden event".
+        payload = json.loads(text) if text else {}
         if not isinstance(payload, dict):
             raise ValueError("CDP payload must be an object")
         if "method" in payload and not isinstance(payload["method"], str):
@@ -99,6 +103,29 @@ def _tap(category, payload, size):
     if _tap_counts[key] <= 2 or _tap_counts[key] % 200 == 0:
         with open(TAP_PATH, "a") as f:
             f.write(json.dumps({**record, "seen": _tap_counts[key]}) + "\n")
+
+
+def _trace(direction, text):
+    """Per-frame timeline to the service log: metadata only, never payloads."""
+    if _tap_enabled():
+        print(f"[trace {time.strftime('%H:%M:%S')}] {direction} {text}", flush=True)
+
+
+def _peers(port):
+    """(pid, command) of both ends of the native socket, for the connect log."""
+    try:
+        out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:ESTABLISHED", "-Fpc"],
+                             capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    pid = None
+    peers = []
+    for line in out.splitlines():
+        if line[:1] == "p":
+            pid = line[1:]
+        elif line[:1] == "c" and pid is not None:
+            peers.append(f"{pid}:{line[1:]}")
+    return " ".join(peers)
 
 
 class DirectBridge:
@@ -140,6 +167,7 @@ class DirectBridge:
             self.pending[self.sequence] = (client, command)
             try:
                 await self.runtime.send(encode_cdp({**command, "id": self.sequence}, self.sequence))
+                _trace("out ", f"{command['method']} seq={self.sequence}")
             except ConnectionClosed:
                 self.pending.pop(self.sequence, None)
                 return False
@@ -151,6 +179,9 @@ class DirectBridge:
             self.runtime = websocket
             await self.cleanup_orphans()
         print(f"[direct] runtime connected; connections={len(self.runtimes)}", flush=True)
+        if _tap_enabled():
+            # lsof takes tens of milliseconds: never delay the receive loop for it.
+            asyncio.get_running_loop().create_task(self._trace_peers())
         try:
             async for raw in websocket:
                 try:
@@ -158,6 +189,9 @@ class DirectBridge:
                     self.categories[category] += 1
                     if self.categories[category] == 1:
                         print(f"[direct] category={category[:80]!r} bytes={len(raw)}", flush=True)
+                    _trace("in  ", f"{category[:40]} {len(raw)}B "
+                          f"{payload.get('method') or payload.get('id') or ''}"
+                          if payload else f"{category[:40]} {len(raw)}B hidden")
                     # The native filter emits {} for hidden internal events.
                     if websocket is not self.runtime or not payload:
                         continue
@@ -192,7 +226,9 @@ class DirectBridge:
                     kind = type(error).__name__
                     self.rejected[kind] += 1
                     if self.rejected[kind] == 1 or self.rejected[kind] % 100 == 0:
-                        print(f"[direct] rejected frame: {kind} count={self.rejected[kind]} bytes={len(raw)}", flush=True)
+                        # 24 bytes cover the DebugMessage header only, not page data.
+                        print(f"[direct] rejected frame: {kind} count={self.rejected[kind]} "
+                              f"bytes={len(raw)} head_hex={raw[:24].hex()}", flush=True)
                     if _tap_enabled():
                         _tap("reject", {"kind": kind, "bytes": len(raw),
                                         "head_hex": raw[:64].hex(),
@@ -217,6 +253,14 @@ class DirectBridge:
                     for client, state in list(self.clients.items()) if state["runtime"] is websocket),
                     return_exceptions=True)
             print(f"[direct] runtime disconnected; connections={len(self.runtimes)}", flush=True)
+
+    async def _trace_peers(self):
+        """Both ends of the native socket (pid:command); diagnostic mode only."""
+        try:
+            peers = await asyncio.to_thread(_peers, self.debug_port)
+            print(f"[trace {time.strftime('%H:%M:%S')}] peers {peers}", flush=True)
+        except (OSError, RuntimeError):
+            pass
 
     async def detach_session(self, session_id):
         self.orphan_sessions.add(session_id)

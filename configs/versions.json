@@ -41,8 +41,11 @@
       "client_version_hex": "f2641d62",
       "notes": "Electron-based WeChatAppEx (flue). Debug switches propagated via CommandLine.",
       "HasSwitchFunc": "0x8C2730",
+      "JsonGetIntFunc": "0x564DB00",
       "JsonGetBoolFunc": "0xF1ADB8",
+      "FlueAppendSwitchFunc": "0x1928DB4",
       "AppendSwitchFunc": "0x93016E0",
+      "CmdlineBuilderFunc": "0x525721C",
       "GetMutableCmdlineFunc": "0x525FAF0",
       "debug_switches": [
         "enable-chrome-inspector",
@@ -53,11 +56,47 @@
         "use-debug-wxpkg",
         "export-wxpkg-content"
       ],
-      "json_bool_keys": ["enable_vconsole", "global_enable_vconsole", "is_game_debug"],
+      "json_bool_keys": [
+        "enable_vconsole",
+        "global_enable_vconsole",
+        "is_game_debug"
+      ],
       "legacy_replacements": {
         "DevToolStringAddr": "removed - switch-based now (auto-launch-devtools)",
         "WechatWebStringAddr": "removed - applet-debug.com URL deleted in 4.1.13",
         "xwebadress": "replaced by xweb-enable-inspect switch"
+      },
+      "sniper": {
+        "HasSwitchFunc": "0x8C2730",
+        "JsonGetIntFunc": "0x564DB00",
+        "JsonGetBoolFunc": "0xF1ADB8",
+        "FlueAppendSwitchFunc": "0x1928DB4",
+        "ChromiumAppendSwitchFunc": "0x93016E0",
+        "CmdlineBuilderFunc": "0x525721C"
+      },
+      "direct": {
+        "OnLoadStartFunc": "0x5722e00",
+        "OnLoadStartFingerprint": "ff0306d1f65715a9f44f16a9fd7b17a9fdc30591f40301aa",
+        "gate_func": "0x92f7ea8",
+        "gate_fingerprint": "ffc307d1fa671aa9f85f1ba9f6571ca9f44f1da9fd7b1ea9fd830791f40301aa",
+        "applet_filter_func": "0x92f4720",
+        "applet_filter_fingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ff8308d1",
+        "applet_filter_branch": "0x92f476c",
+        "applet_branch_word": "0x54000200",
+        "applet_branch_patch": "0xd503201f",
+        "webview_filter_func": "0x92f2344",
+        "webview_filter_fingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ffc307d1",
+        "webview_branch": "0x92f2390",
+        "webview_branch_word": "0x54000200",
+        "webview_branch_patch": "0xd503201f",
+        "onload_state_offset": "0x38",
+        "onload_manager_offset": "0x610",
+        "gate_state_offset": "0x8",
+        "gate_app_offset": "0x5d0",
+        "gate_config_offset": "0x10",
+        "scene_offset": "0x1c8",
+        "scene_debug_flag_offset": null,
+        "debug_scene": 1101
       },
       "h5": {
         "wechat_version": "4.1.13.98",
@@ -72,6 +111,75 @@
         "execute_slot": "0x178",
         "pointer_cage_mask": "0xb5da980",
         "execute_fingerprint": "ff c3 00 d1 f4 4f 01 a9 fd 7b 02 a9 fd 83 00 91"
+      }
+    },
+    "f2642164": {
+      "flow": "new",
+      "version": "4.2.1.100",
+      "appex_version": "2.5.9.26380",
+      "client_version_hex": "f2642164",
+      "notes": "The main Framework image moved to WeChatAppEx.app/Contents/Resources/. Addresses were re-derived 2026-12-20 from the ARM64 slice (sha256 bbf3d2a0...). This build has no default debug endpoint: an empty remote_debug_endpoint means the debug gate never runs. Its SendToClient filter is a whitelist whose empty result falls back to the original payload, so the filter must stay intact: the 4.1.13 NOP/branch bypass returns an empty payload here.",
+      "debug_switches": [
+        "enable-chrome-inspector",
+        "enable-ui-devtools",
+        "enable-vconsole",
+        "auto-launch-devtools",
+        "xweb-enable-inspect",
+        "use-debug-wxpkg",
+        "export-wxpkg-content"
+      ],
+      "sniper": {
+        "HasSwitchFunc": "0x8C89F8",
+        "HasSwitchFingerprint": "ff0302d1fc6f02a9fa6703a9f85f04a9f65705a9",
+        "JsonGetIntFunc": "0x576F60C",
+        "JsonGetIntFingerprint": "ff0301d1f65701a9f44f02a9fd7b03a9fdc30091",
+        "JsonGetBoolFunc": "0xEE6350",
+        "JsonGetBoolFingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9",
+        "FlueAppendSwitchFunc": "0x18E33B4",
+        "FlueAppendSwitchFingerprint": "ff0303d1fc6f06a9fa6707a9f85f08a9f65709a9",
+        "ChromiumAppendSwitchFunc": "0xBAFF24",
+        "ChromiumAppendSwitchFingerprint": "ff8302d1fc6f04a9fa6705a9f85f06a9f65707a9",
+        "CmdlineBuilderFunc": "0x52A8BE0",
+        "CmdlineBuilderFingerprint": "ff8307d1fc6f18a9fa6719a9f85f1aa9f6571ba9"
+      },
+      "direct": {
+        "OnLoadStartFunc": "0x5876000",
+        "OnLoadStartFingerprint": "ff0306d1f65715a9f44f16a9fd7b17a9fdc30591f40301aa",
+        "gate_func": "0x948DF9C",
+        "gate_fingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ff8306d1",
+        "applet_filter_func": "0x948A798",
+        "applet_filter_fingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ff8308d1",
+        "onload_state_offset": "0x38",
+        "onload_app_offset": "0x610",
+        "onload_manager_offset": "0x650",
+        "gate_state_offset": "0x8",
+        "gate_app_offset": "0x610",
+        "gate_config_offset": "0x10",
+        "scene_offset": "0x1e0",
+        "scene_debug_flag_offset": "0x2ec",
+        "debug_scene": 1101,
+        "gate_in_onload": true,
+        "config_endpoint_offset": "0x1b8",
+        "state_endpoint_offset": "0x298",
+        "debug_endpoint": "ws://127.0.0.1:9421",
+        "allowed_scenes": [
+          1000,
+          1005,
+          1007,
+          1008,
+          1012,
+          1027,
+          1035,
+          1053,
+          1074,
+          1145,
+          1178,
+          1256,
+          1260,
+          1302,
+          1308,
+          1400
+        ]
       }
     }
   }

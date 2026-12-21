@@ -63,6 +63,16 @@ def snapshot(port=8780):
             pass
     except (OSError, ValueError, TypeError, KeyError) as exc:
         result['reason'] = '网页服务未连接 · ' + type(exc).__name__
+        # A service that refused to start (unsupported build, missing
+        # dependency) leaves its reason in the state file.
+        try:
+            state = json.loads(STATE_PATH.read_text())
+            if isinstance(state, dict) and state.get('port') == port and state.get('reason'):
+                result.update(reason=str(state['reason'])[:2000],
+                              build=state.get('build'),
+                              unsupported=state.get('unsupported') is True)
+        except (OSError, ValueError, TypeError):
+            pass
     return result
 
 

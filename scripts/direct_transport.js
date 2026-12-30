@@ -23,6 +23,11 @@
     // 4.2.1: OnLoadStart pre-checks the scene, a debug flag and a non-empty
     // endpoint before it calls the gate, so those are staged in OnLoadStart.
     const GATE_IN_ONLOAD = D.gate_in_onload === true;
+    // 4.2.2: both OnLoadStart and the gate ask one small predicate whether an
+    // app may open the debug gate. While an OnLoadStart call is armed the
+    // predicate answer is forced, so no scene or flag memory is written.
+    const PREDICATE = !!D.predicate_func;
+    const TAG_MASK = ptr('-4');   // low two bits are tags
     // The browser process re-enters OnLoadStart before its asynchronous
     // WebSocket connection is up; re-arming would replace the connecting client.
     const ARM_COOLDOWN_MS = 8000;
@@ -54,6 +59,7 @@
     let disposed = false;
     let connectionLeaseUntil = 0;
     let armedUntil = 0;
+    let armed = null;   // {app} while an OnLoadStart call is armed
 
     function connectionAlive() {
         return Date.now() < connectionLeaseUntil;
@@ -79,18 +85,27 @@
         return value;
     }
 
+    // The scene as this build's gate check reads it:
+    //   4.1.13 / 4.2.1: U32(config + scene_offset)
+    //   4.2.2: the config points at a launch-info object that owns the scene
+    //          (a null pointer means WeChat's built-in default, which is never
+    //          a listed scene, so nothing is armed for it)
+    function sceneAddress(config) {
+        const holder = D.scene_holder_offset ? pointerAt(config.add(D.scene_holder_offset)) : config;
+        const scene = holder.add(D.scene_offset);
+        if (!mapped(scene, 4, 'r')) throw new Error('unreadable_scene');
+        return scene;
+    }
+
     // scene pointer chain, offsets per profile:
     //   state = *(manager + gate_state_offset)
     //   app   = *(state + gate_app_offset)
     //   conf  = *(app + gate_config_offset)
-    //   scene = U32(conf + scene_offset)
     function scenePointer(manager) {
         const state = pointerAt(manager.add(D.gate_state_offset));
         const app = pointerAt(state.add(D.gate_app_offset));
         const config = pointerAt(app.add(D.gate_config_offset));
-        const scene = config.add(D.scene_offset);
-        if (!mapped(scene, 4, 'r')) throw new Error('unreadable_scene');
-        return scene;
+        return sceneAddress(config);
     }
 
     // ---- staged writes: every patch keeps the original bytes and is only
@@ -114,6 +129,37 @@
         for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
         bytes[23] = text.length;
         return bytes;
+    }
+
+    // The std::string the gate connects to. 4.1.13 / 4.2.1 store it inline;
+    // 4.2.2 stores a pointer whose low two bits are tags.
+    function endpointString(owner, offset) {
+        const slot = owner.add(offset);
+        return D.endpoint_indirect ? pointerAt(slot).and(TAG_MASK) : slot;
+    }
+
+    function pointerBytes(value) {
+        const bytes = new Uint8Array(8);
+        for (let i = 0; i < 8; i++) bytes[i] = value.shr(8 * i).and(0xff).toUInt32();
+        return bytes;
+    }
+
+    // A std::string owned by this script, alive for as long as the script is.
+    // Builds with an indirect endpoint lend it through the pointer slot for
+    // the duration of one OnLoadStart call: the gate copies it into the client
+    // it creates, and no object shared by WeChat is ever written to.
+    const ownedEndpoint = D.endpoint_indirect && D.debug_endpoint
+        ? Memory.alloc(24) : null;
+    if (ownedEndpoint) ownedEndpoint.writeByteArray(shortString(D.debug_endpoint).buffer);
+
+    function stageEndpoint(writes, slot) {
+        if (!D.endpoint_indirect) {
+            stage(writes, slot, shortString(D.debug_endpoint));
+            return;
+        }
+        const original = slot.readPointer();
+        if (original.isNull()) throw new Error('null_endpoint');
+        stage(writes, slot, pointerBytes(ownedEndpoint.or(original.and(3))));
     }
 
     // 'empty' / 'set' / 'long': the endpoint value itself is never logged.
@@ -146,60 +192,68 @@
     }
 
     function finish(patch, hook) {
-        const key = patch.writes[0].address.toString();
-        if (patches.get(key) === patch) patches.delete(key);
+        if (patches.get(patch.key) === patch) patches.delete(patch.key);
         log('scene', hook, {scene: patch.scene, restored: restore(patch.writes)});
     }
 
     function restoreAll() {
+        armed = null;
         for (const patch of Array.from(patches.values())) finish(patch, 'gate');
         patches.clear();
     }
 
     // 4.2.1: OnLoadStart only calls the gate when the scene is the debug
     // scene, the debug flag is 1 and the endpoint is non-empty. Stage all of
-    // them for the duration of this call; the gate copies the endpoint into
-    // the client it creates, so the originals can come back afterwards.
+    // them for the duration of this call.
+    // 4.2.2: a predicate answers that question; it is forced while armed and
+    // only the endpoint the gate connects to has to be supplied.
     function armGate(container, invocation, details) {
         if (!forceLoad || Date.now() < armedUntil) return false;
         const state = pointerAt(container.add(D.onload_state_offset));
         const manager = pointerAt(state.add(D.onload_manager_offset));
         const app = pointerAt(state.add(D.onload_app_offset || D.gate_app_offset));
         const config = pointerAt(app.add(D.gate_config_offset));
-        const sceneAddress = config.add(D.scene_offset);
-        if (!scenePointer(manager).equals(sceneAddress)) {
+        const sceneSlot = sceneAddress(config);
+        if (!PREDICATE && !scenePointer(manager).equals(sceneSlot)) {
             details.chain = 'mismatch';
             return false;
         }
-        const scene = sceneAddress.readU32();
+        const scene = sceneSlot.readU32();
         const flagAddress = D.scene_debug_flag_offset ? config.add(D.scene_debug_flag_offset) : null;
-        const stateEndpoint = pointerAt(manager.add(D.gate_state_offset)).add(D.state_endpoint_offset);
-        const configEndpoint = config.add(D.config_endpoint_offset);
+        const managerState = pointerAt(manager.add(D.gate_state_offset));
+        const stateSlot = managerState.add(D.state_endpoint_offset);
+        const configSlot = config.add(D.config_endpoint_offset);
+        const stateEndpoint = endpointString(managerState, D.state_endpoint_offset);
+        const configEndpoint = endpointString(config, D.config_endpoint_offset);
         details.flag = flagAddress && mapped(flagAddress, 4, 'r') ? flagAddress.readU32() : null;
         details.endpoint = endpointState(stateEndpoint) + '/' + endpointState(configEndpoint);
         if (!allowedScenes.has(scene)) return false;
         // An endpoint WeChat already carries (for example from the official
         // IDE) belongs to its owner: never redirect that session.
         if (details.endpoint !== 'empty/empty') { details.skip = 'endpoint_present'; return false; }
-        const key = sceneAddress.toString();
+        const key = sceneSlot.toString();
         if (patches.has(key) || patches.size >= 16) return false;
-        const targets = [sceneAddress, stateEndpoint, configEndpoint];
-        if (flagAddress) targets.push(flagAddress);
-        const sizes = [4, 24, 24];
-        if (flagAddress) sizes.push(4);
-        for (let i = 0; i < targets.length; i++) {
-            if (!mapped(targets[i], sizes[i], 'r') || !mapped(targets[i], sizes[i], 'w')) return false;
-        }
         const writes = [];
-        stage(writes, sceneAddress, u32(D.debug_scene));
-        if (flagAddress) stage(writes, flagAddress, u32(1));
-        const text = shortString(D.debug_endpoint);
-        stage(writes, configEndpoint, text);
-        stage(writes, stateEndpoint, text);
-        const patch = {writes: writes, scene: scene};
+        const patch = {writes: writes, scene: scene, key: key};
+        if (PREDICATE) {
+            if (!mapped(stateSlot, 8, 'r') || !mapped(stateSlot, 8, 'w')) return false;
+            stageEndpoint(writes, stateSlot);
+        } else {
+            const targets = [sceneSlot, stateSlot, configSlot];
+            const sizes = [4, D.endpoint_indirect ? 8 : 24, D.endpoint_indirect ? 8 : 24];
+            if (flagAddress) { targets.push(flagAddress); sizes.push(4); }
+            for (let i = 0; i < targets.length; i++) {
+                if (!mapped(targets[i], sizes[i], 'r') || !mapped(targets[i], sizes[i], 'w')) return false;
+            }
+            stage(writes, sceneSlot, u32(D.debug_scene));
+            if (flagAddress) stage(writes, flagAddress, u32(1));
+            stageEndpoint(writes, configSlot);
+            stageEndpoint(writes, stateSlot);
+        }
         patches.set(key, patch);
         invocation.patch = patch;
         armedUntil = Date.now() + ARM_COOLDOWN_MS;
+        if (PREDICATE) armed = {app: app};
         details.scene_patched = scene;
         return true;
     }
@@ -264,10 +318,11 @@
         const checks = [
             [D.OnLoadStartFunc, D.OnLoadStartFingerprint],
             [D.gate_func, D.gate_fingerprint],
-            [D.applet_filter_func, D.applet_filter_fingerprint]
+            [D.applet_filter_func, D.applet_filter_fingerprint],
+            [D.predicate_func, D.predicate_fingerprint]
         ];
         for (const [offset, hex] of checks) {
-            if (!fingerprint(module, offset, hex)) throw new Error('fingerprint_mismatch');
+            if (offset && !fingerprint(module, offset, hex)) throw new Error('fingerprint_mismatch');
         }
         // Filter guards are patched only when the profile carries a branch
         // for them. 4.1.13: NOP/branch past the filter releases the hidden
@@ -338,12 +393,13 @@
                             args[1] = ptr(1);
                             details.forced = true;
                         }
-                    } catch (_) { details.reason = 'unavailable'; }
+                    } catch (_) { details.reason = 'unavailable'; details.detail = String(_.message || _); }
                 }
                 log('enter', 'OnLoadStart', details);
             },
             onLeave: function () {
                 if (this.patch) finish(this.patch, 'OnLoadStart');
+                armed = null;
                 log('exit', 'OnLoadStart');
             }
         }));
@@ -360,14 +416,14 @@
                         const config = pointerAt(pointerAt(candidate.add(D.gate_app_offset)).add(D.gate_config_offset));
                         flag = config.add(D.scene_debug_flag_offset);
                     }
-                    const change = enabled && !connectionAlive() && allowedScenes.has(scene)
-                        && patches.size < 16 && !patches.has(key) && mapped(address, 4, 'w')
+                    const change = enabled && !PREDICATE && !connectionAlive()
+                        && allowedScenes.has(scene) && patches.size < 16 && !patches.has(key) && mapped(address, 4, 'w')
                         && (!flag || mapped(flag, 4, 'w'));
                     if (change) {
                         const writes = [];
                         stage(writes, address, u32(D.debug_scene));
                         if (flag && flag.readU32() !== 1) stage(writes, flag, u32(1));
-                        const patch = {writes: writes, scene: scene};
+                        const patch = {writes: writes, scene: scene, key: key};
                         patches.set(key, patch);
                         this.patch = patch;
                     }
@@ -381,6 +437,22 @@
                 log('exit', 'gate');
             }
         }));
+        if (PREDICATE) {
+            hooks.push(Interceptor.attach(module.base.add(D.predicate_func), {
+                onEnter: function (args) {
+                    this.force = false;
+                    if (!armed || disposed) return;
+                    this.force = true;
+                    this.sameApp = args[0].equals(armed.app);
+                },
+                onLeave: function (retval) {
+                    if (this.force) {
+                        log('scene', 'predicate', {forced: retval.toInt32() === 0, same_app: this.sameApp});
+                        if (retval.toInt32() === 0) retval.replace(ptr(1));
+                    }
+                }
+            }));
+        }
         log('enter', 'probe', {enabled: false, profile: PROFILE.version_id});
         recv('enable', function onEnable(message) {
             if (disposed) return;

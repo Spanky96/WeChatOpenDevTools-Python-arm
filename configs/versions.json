@@ -181,6 +181,79 @@
           1400
         ]
       }
+    },
+    "f264220d": {
+      "flow": "new",
+      "version": "4.2.2",
+      "appex_version": "2.6.10.26795",
+      "client_version_hex": "f264220d",
+      "notes": "Same image location as 4.2.1.100 (ARM64 slice sha256 16aca416...). The gate check moved into one predicate (0x5cc0e54, called by OnLoadStart and the gate); the scene now lives in a launch-info object the config points at and the endpoints are tagged pointers to std::string. No default debug endpoint. Filters stay intact, as on 4.2.1.",
+      "debug_switches": [
+        "enable-chrome-inspector",
+        "enable-ui-devtools",
+        "enable-vconsole",
+        "auto-launch-devtools",
+        "xweb-enable-inspect",
+        "use-debug-wxpkg",
+        "export-wxpkg-content"
+      ],
+      "sniper": {
+        "HasSwitchFunc": "0x259d3c",
+        "HasSwitchFingerprint": "ff0302d1fc6f02a9fa6703a9f85f04a9f65705a9",
+        "JsonGetIntFunc": "0x5b979a8",
+        "JsonGetIntFingerprint": "ff0301d1f65701a9f44f02a9fd7b03a9fdc30091",
+        "JsonGetBoolFunc": "0x20712a4",
+        "JsonGetBoolFingerprint": "ff4302d1fc6f03a9fa6704a9f85f05a9f65706a9",
+        "FlueAppendSwitchFunc": "0x181cb50",
+        "FlueAppendSwitchFingerprint": "ff0303d1fc6f06a9fa6707a9f85f08a9f65709a9",
+        "ChromiumAppendSwitchFunc": "0xb161f8",
+        "ChromiumAppendSwitchFingerprint": "ff8302d1fc6f04a9fa6705a9f85f06a9f65707a9",
+        "CmdlineBuilderFunc": "0x5640304",
+        "CmdlineBuilderFingerprint": "ff8307d1fc6f18a9fa6719a9f85f1aa9f6571ba9"
+      },
+      "direct": {
+        "OnLoadStartFunc": "0x5caaf50",
+        "OnLoadStartFingerprint": "ff0306d1f65715a9f44f16a9fd7b17a9fdc30591f40301aa",
+        "gate_func": "0x9b68f90",
+        "gate_fingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ff8306d1",
+        "applet_filter_func": "0x9b6589c",
+        "applet_filter_fingerprint": "fc6fbaa9fa6701a9f85f02a9f65703a9f44f04a9fd7b05a9fd430191ff8308d1",
+        "predicate_func": "0x5cc0e54",
+        "predicate_fingerprint": "080840f9880100b409d540b93f0500712101005409e540f9",
+        "onload_state_offset": "0x38",
+        "onload_app_offset": "0x368",
+        "onload_manager_offset": "0x3a8",
+        "gate_state_offset": "0x8",
+        "gate_app_offset": "0x368",
+        "gate_config_offset": "0x10",
+        "scene_holder_offset": "0x1c8",
+        "scene_offset": "0x50",
+        "scene_debug_flag_offset": "0xd4",
+        "debug_scene": 1101,
+        "gate_in_onload": true,
+        "config_endpoint_offset": "0x188",
+        "state_endpoint_offset": "0x268",
+        "endpoint_indirect": true,
+        "debug_endpoint": "ws://127.0.0.1:9421",
+        "allowed_scenes": [
+          1000,
+          1005,
+          1007,
+          1008,
+          1012,
+          1027,
+          1035,
+          1053,
+          1074,
+          1145,
+          1178,
+          1256,
+          1260,
+          1302,
+          1308,
+          1400
+        ]
+      }
     }
   }
 }
